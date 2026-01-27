@@ -520,7 +520,7 @@ namespace Bears
                         using (var scope = new EditorGUILayout.HorizontalScope())
                         {
                             string p = resultPath;
-                            p = p.Replace(Application.dataPath.Substring(0, Application.dataPath.Length - 7), ""); // make path relative to project
+                            p = p.Replace(Application.dataPath.Substring(0, Application.dataPath.Length - "Assets".Length), ""); // make path relative to project
                             var shortenedPath = "..." + p.Substring(0, Math.Min(80, p.Length)) + "...";
                             GUILayout.Label(new GUIContent(shortenedPath, resultPath));
                             if (GUILayout.Button("Browse", GUILayout.Width(100)))
