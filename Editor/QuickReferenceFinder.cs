@@ -53,7 +53,61 @@ namespace Bears
             string selectedPath = AssetDatabase.GetAssetPath(asset);
             string selectedGuid = AssetDatabase.AssetPathToGUID(selectedPath);
             
-            return FindReferencesToString(selectedGuid);
+            SearchResults results = FindReferencesToString(selectedGuid);
+
+            // Supplementary: find model assets that resolve to this material
+            // through the ModelImporter's name-based material search.
+            // These references have no GUID on disk and are invisible to text search.
+            if (asset is Material targetMaterial)
+            {
+                List<Object> modelRefs = FindModelImporterReferences(targetMaterial);
+                foreach (Object modelRef in modelRefs)
+                {
+                    if (!results.Assets.Contains(modelRef))
+                        results.Assets.Add(modelRef);
+                }
+            }
+
+            return results;
+        }
+
+        /// <summary>
+        /// Finds model assets (FBX, etc.) that use the given material through
+        /// the ModelImporter's name-based material resolution — references that
+        /// are invisible to a GUID text search because no GUID is stored on disk.
+        /// </summary>
+        private static List<Object> FindModelImporterReferences(Material targetMaterial)
+        {
+            var results = new List<Object>();
+
+            string[] modelGuids = AssetDatabase.FindAssets("t:Model");
+
+            for (int i = 0; i < modelGuids.Length; i++)
+            {
+                string modelPath = AssetDatabase.GUIDToAssetPath(modelGuids[i]);
+
+                GameObject modelRoot = AssetDatabase.LoadAssetAtPath<GameObject>(modelPath);
+                if (modelRoot == null)
+                    continue;
+
+                Renderer[] renderers = modelRoot.GetComponentsInChildren<Renderer>(true);
+                foreach (Renderer renderer in renderers)
+                {
+                    foreach (Material mat in renderer.sharedMaterials)
+                    {
+                        if (mat == targetMaterial)
+                        {
+                            Object modelAsset = AssetDatabase.LoadMainAssetAtPath(modelPath);
+                            if (modelAsset != null && !results.Contains(modelAsset))
+                                results.Add(modelAsset);
+                            goto nextModel;
+                        }
+                    }
+                }
+                nextModel:;
+            }
+
+            return results;
         }
 
         /// <summary>
@@ -91,7 +145,7 @@ namespace Bears
 
             var startTime = DateTime.Now;
 
-            string[] exts = { "prefab", "unity", "mat", "asset", "shader", "cginc", "compute" };
+            string[] exts = { "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta" };
             string projectDir = Application.dataPath.Substring(0, Application.dataPath.Length - 7);
 
             // Create a temporary instance to access instance methods
@@ -129,6 +183,10 @@ namespace Bears
                 string normalizedFilePath = cleanFilePath.Replace("\\", "/");
                 string normalizedDataPath = Application.dataPath.Replace("\\", "/");
                 string assetPath = normalizedFilePath.Replace(normalizedDataPath, "Assets");
+
+                // .meta file hits need the suffix stripped to resolve to the owning asset
+                if (assetPath.EndsWith(".meta"))
+                    assetPath = assetPath.Substring(0, assetPath.Length - 5);
 
                 Object obj = AssetDatabase.LoadAssetAtPath<Object>(assetPath);
                 if (obj != null)
