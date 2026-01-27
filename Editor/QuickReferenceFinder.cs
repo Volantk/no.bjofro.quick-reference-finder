@@ -576,7 +576,15 @@ namespace Bears
                     process.WaitForExit();
                     
                     if (!string.IsNullOrEmpty(error))
-                        Debug.LogWarning($"Search error: {error}");
+                    {
+                        // findstr on Windows emits "FINDSTR: Cannot open <path>" for files
+                        // with non-ASCII characters in their paths (e.g. en-dashes, accents).
+                        // These are non-fatal — findstr continues past them — so filter them out.
+                        string[] errorLines = error.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                        var fatalErrors = errorLines.Where(line => !line.Contains("Cannot open")).ToArray();
+                        if (fatalErrors.Length > 0)
+                            Debug.LogWarning($"Search error: {string.Join(Environment.NewLine, fatalErrors)}");
+                    }
                     
                     // normalize line endings to environment
                     output = output.Replace("\r\n", Environment.NewLine).Replace("\n", Environment.NewLine);
