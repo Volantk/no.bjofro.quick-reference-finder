@@ -145,7 +145,13 @@ namespace Bears
 
             var startTime = DateTime.Now;
 
-            string[] exts = { "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta" };
+            string[] exts = {
+                "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta",
+                "shadergraph", "shadersubgraph", "hlsl",
+                "controller", "anim", "overrideController",
+                "lighting", "playable", "signal",
+                "brush", "terrainlayer", "spriteatlas",
+            };
             string projectDir = Application.dataPath.Substring(0, Application.dataPath.Length - 7);
 
             // Create a temporary instance to access instance methods
@@ -179,10 +185,13 @@ namespace Bears
                 string cleanFilePath = path.Substring(0, colonIndex);
                 long fileLineNumber = long.Parse(path.Substring(colonIndex + 1, path.IndexOf(':', colonIndex + 1) - colonIndex - 1));
 
-                // Normalize paths for cross-platform compatibility
+                // Normalize paths and convert to project-relative path.
+                // Using the project root (parent of Assets/) so that both
+                // Assets/ and Packages/ paths are converted correctly.
                 string normalizedFilePath = cleanFilePath.Replace("\\", "/");
-                string normalizedDataPath = Application.dataPath.Replace("\\", "/");
-                string assetPath = normalizedFilePath.Replace(normalizedDataPath, "Assets");
+                string normalizedProjectDir = Application.dataPath.Replace("\\", "/");
+                normalizedProjectDir = normalizedProjectDir.Substring(0, normalizedProjectDir.Length - "Assets".Length);
+                string assetPath = normalizedFilePath.Replace(normalizedProjectDir, "");
 
                 // .meta file hits need the suffix stripped to resolve to the owning asset
                 if (assetPath.EndsWith(".meta"))
