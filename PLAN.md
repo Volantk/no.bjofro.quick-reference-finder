@@ -53,171 +53,55 @@ project files. On Windows it uses `findstr`, on macOS it uses `grep` via
 
 ---
 
-## Options Considered
+## Chosen Approach: Option D — Hybrid (parallel findstr + C# fallback)
 
-### Option A: Pure C# (`Parallel.ForEach` + `File.ReadAllBytes` + byte search)
-
-Enumerate all matching files with `Directory.EnumerateFiles`, then search each
-file's contents in parallel using C# directly — no external processes.
+Keep the fast parallel findstr/grep primary path. Add a C# fallback that catches
+the files findstr can't open due to non-ASCII path encoding.
 
 ```
-Speed:       ~1.5–3s estimated (I/O bound on 846 MB across 19,506 files)
-Reliability: Perfect — handles all Unicode paths, no external dependencies
-Complexity:  ~40 lines, single code path for all platforms
+Speed:       ~0.5s (findstr) + ~0.01s (C# fallback on ~7 files)
+Reliability: Complete — all files searched regardless of path encoding
+Complexity:  Moderate — primary path unchanged, small C# supplement
 ```
 
-**Pros:**
-- Zero external dependencies — no findstr, no grep, no Git required
-- Handles all file paths (Unicode, spaces, special characters)
-- Single code path for Windows, macOS, and Linux
-- No process spawn overhead
-- Can optimize: search as raw bytes (GUIDs are ASCII), skip small files, stop at
-  first match per file
+### Key design insight
 
-**Cons:**
-- Slower than parallel findstr (~1.5–3s vs ~0.5s) due to .NET file I/O overhead
-  opening 19,506 files
-- Loads file content into managed memory (GC pressure on large files)
+We don't need to parse stderr to detect which files findstr skipped. Instead:
 
-### Option B: Keep parallel findstr/grep (status quo with cleanup)
+1. **On Windows:** After the findstr pass, enumerate all matching files, filter
+   to those with non-ASCII characters in the path, and search them with C#.
+   This is cheap — 7 files totalling ~5 KB in this project.
 
-Keep the current external-process approach but clean up the code.
+2. **On macOS:** `grep` handles Unicode paths natively. No fallback needed.
 
-```
-Speed:       ~0.5s (measured)
-Reliability: Skips non-ASCII paths on Windows (7 files in this project)
-Complexity:  Platform-conditional, 57 processes
-```
-
-**Pros:**
-- Fastest measured approach by 3–6×
-- Already working and tested
-
-**Cons:**
-- Non-ASCII path bug (unfixable with findstr)
-- Platform-conditional code maintenance
-- 57 process spawns per search
-
-### Option C: Use `grep.exe` from Git for Windows on all platforms
-
-Replace findstr with grep everywhere. On Windows, locate `grep.exe` from the Git
-installation (`C:\Program Files\Git\usr\bin\grep.exe`).
-
-```
-Speed:       ~1.9–3.9s (1–6 parallel processes)
-Reliability: Handles Unicode paths; requires Git for Windows installed
-Complexity:  Unified code, but needs grep.exe discovery logic
-```
-
-**Pros:**
-- Single search tool across platforms
-- Handles Unicode paths
-- Supports `--include` for multiple extensions in one process
-
-**Cons:**
-- 4–8× slower than parallel findstr
-- Depends on Git for Windows being installed (common but not guaranteed)
-- Need to discover grep.exe path (registry, PATH, well-known locations)
-
-### Option D: Hybrid — parallel findstr primary, C# fallback
-
-Keep findstr for speed but add a C# pass for files that findstr skipped.
-
-```
-Speed:       ~0.5s primary + ~0.01s fallback (only non-ASCII files)
-Reliability: Complete coverage
-Complexity:  Highest — two search implementations
-```
-
-**Pros:**
-- Best of both worlds: fast primary path, complete coverage
-
-**Cons:**
-- Most complex to implement and maintain
-- Need to detect which files findstr skipped (parse stderr)
-- Two code paths = two sets of bugs
-
----
-
-## Recommendation: Option A — Pure C#
-
-Despite being ~3× slower than the current approach, the pure C# option is the
-best long-term choice because:
-
-1. **Reliability over raw speed.** 0.5s vs ~2s is imperceptible in an
-   interactive editor tool. Both feel instant. The non-ASCII bug is a real
-   correctness issue.
-
-2. **Zero dependencies.** No findstr, no grep, no Git. Works on any Unity
-   platform.
-
-3. **Single code path.** Eliminates the `IsMacOS()` branch and all
-   platform-specific argument escaping.
-
-4. **Simpler codebase.** No process spawning, no stdout/stderr parsing, no error
-   filtering. ~40 lines replaces ~50 lines.
-
-5. **Optimizable.** Byte-level search on raw file content avoids encoding
-   overhead. Can skip files by size. Can stop at first match per file. Can use
-   `Parallel.ForEach` with tunable degree of parallelism.
+This avoids the main complexity concern of Option D (parsing stderr to detect
+failures). The C# fallback is unconditional on Windows — it always runs for the
+tiny set of non-ASCII files, regardless of whether findstr actually failed on
+them. This is simpler and more robust than failure detection.
 
 ---
 
 ## Implementation Plan
 
-### Replace `RunSearch()` and the call site in `FindReferencesToString()`
+### Step 1: Extract extension list to a shared constant
 
-Remove `RunSearch()` and the `IsMacOS()` helper. Replace the process-spawning
-block in `FindReferencesToString()` with:
+Move the extension list out of `FindReferencesToString()` so both the process
+search and the C# fallback can use it.
 
 ```csharp
 private static readonly string[] SearchExtensions = {
-    ".prefab", ".unity", ".mat", ".asset", ".shader", ".cginc", ".compute", ".meta",
-    ".shadergraph", ".shadersubgraph", ".hlsl",
-    ".controller", ".anim", ".overrideController",
-    ".lighting", ".playable", ".signal",
-    ".brush", ".terrainlayer", ".spriteatlas",
+    "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta",
+    "shadergraph", "shadersubgraph", "hlsl",
+    "controller", "anim", "overrideController",
+    "lighting", "playable", "signal",
+    "brush", "terrainlayer", "spriteatlas",
 };
-
-private static readonly HashSet<string> SearchExtensionSet =
-    new HashSet<string>(SearchExtensions, StringComparer.OrdinalIgnoreCase);
 ```
 
-The search itself:
+### Step 2: Add `ContainsBytes` helper
 
-```csharp
-string projectDir = Application.dataPath.Substring(0, Application.dataPath.Length - "Assets".Length);
-string[] searchRoots = {
-    Path.Combine(projectDir, "Assets"),
-    Path.Combine(projectDir, "Packages"),
-    Path.Combine(projectDir, "ProjectSettings"),
-};
-
-byte[] needle = System.Text.Encoding.ASCII.GetBytes(searchText);
-var foundPaths = new System.Collections.Concurrent.ConcurrentBag<string>();
-
-var allFiles = searchRoots
-    .Where(Directory.Exists)
-    .SelectMany(root => Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-    .Where(f => SearchExtensionSet.Contains(Path.GetExtension(f)));
-
-Parallel.ForEach(allFiles, filePath =>
-{
-    try
-    {
-        byte[] content = File.ReadAllBytes(filePath);
-        if (ContainsBytes(content, needle))
-            foundPaths.Add(filePath);
-    }
-    catch (Exception e)
-    {
-        // Log but don't fail — file may be locked or inaccessible
-        Debug.LogWarning($"Could not search file: {filePath} ({e.Message})");
-    }
-});
-```
-
-With a fast byte search helper:
+A fast byte-level substring search. GUIDs and search text are ASCII, so we can
+search raw file bytes without encoding overhead.
 
 ```csharp
 private static bool ContainsBytes(byte[] haystack, byte[] needle)
@@ -250,62 +134,225 @@ private static bool ContainsBytes(byte[] haystack, byte[] needle)
 }
 ```
 
-### Update result processing
+### Step 3: Add `HasNonAsciiChars` helper
 
-The current code parses `path:lineNumber:content` output. Replace with direct
-path processing:
+Detects paths that findstr will fail to open.
 
 ```csharp
-string normalizedProjectDir = projectDir.Replace("\\", "/");
-
-foreach (string filePath in foundPaths)
+private static bool HasNonAsciiChars(string text)
 {
-    string assetPath = filePath.Replace("\\", "/")
-                               .Replace(normalizedProjectDir, "");
-
-    if (assetPath.EndsWith(".meta"))
-        assetPath = assetPath.Substring(0, assetPath.Length - 5);
-
-    Object obj = AssetDatabase.LoadAssetAtPath<Object>(assetPath);
-    if (obj != null)
+    for (int i = 0; i < text.Length; i++)
     {
-        if (!results.Assets.Contains(obj))
-            results.Assets.Add(obj);
+        if (text[i] > 127)
+            return true;
     }
-    else
+    return false;
+}
+```
+
+### Step 4: Add `SearchNonAsciiFiles` method
+
+Searches files that findstr can't open. Only called on Windows.
+
+```csharp
+/// <summary>
+/// Searches files with non-ASCII paths that findstr cannot open.
+/// Returns absolute file paths of matches.
+/// </summary>
+private static List<string> SearchNonAsciiFiles(string searchText, string[] searchRoots)
+{
+    byte[] needle = System.Text.Encoding.ASCII.GetBytes(searchText);
+    var results = new List<string>();
+
+    var extensionSet = new HashSet<string>(
+        SearchExtensions.Select(e => "." + e),
+        StringComparer.OrdinalIgnoreCase);
+
+    foreach (string root in searchRoots)
     {
-        if (!results.NonAssetPaths.Contains(filePath))
-            results.NonAssetPaths.Add(filePath);
+        if (!Directory.Exists(root))
+            continue;
+
+        foreach (string filePath in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            if (!extensionSet.Contains(Path.GetExtension(filePath)))
+                continue;
+
+            if (!HasNonAsciiChars(filePath))
+                continue;
+
+            try
+            {
+                byte[] content = File.ReadAllBytes(filePath);
+                if (ContainsBytes(content, needle))
+                    results.Add(filePath);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Could not search file: {filePath} ({e.Message})");
+            }
+        }
     }
 
-    if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
+    return results;
+}
+```
+
+This method:
+- Enumerates all files across the search roots
+- Filters to matching extensions
+- Filters to non-ASCII paths only (the tiny set findstr can't handle)
+- Searches those files with C# byte matching
+- Returns absolute paths of matches
+
+The enumeration of all 19,506 files takes ~0.4s in the worst case, but in
+practice the `HasNonAsciiChars` check is a simple loop and the actual
+`File.ReadAllBytes` only runs on ~7 files. The total cost is negligible.
+
+**Optimization:** `Directory.EnumerateFiles` walks the entire tree regardless.
+To avoid paying the enumeration cost, we can limit it to only the directories
+known to contain non-ASCII files. But since this cost is marginal compared to
+the findstr search and enumeration is lazy (yielded), this optimization isn't
+necessary for the initial implementation.
+
+### Step 5: Integrate into `FindReferencesToString()`
+
+After the existing findstr/grep block and before result processing, add the
+Windows-only C# fallback:
+
+```csharp
+// After: Task.WaitAll(tasks);
+// After: string combinedOutput = ...;
+
+// On Windows, findstr silently skips files with non-ASCII paths.
+// Search those separately with C#.
+List<string> fallbackPaths = null;
+if (!IsMacOS())
+{
+    fallbackPaths = SearchNonAsciiFiles(searchText, searchRoots);
+}
+```
+
+Then in the result-processing loop, after processing `combinedOutput`, add:
+
+```csharp
+// Process C# fallback results (Windows only, non-ASCII paths)
+if (fallbackPaths != null)
+{
+    foreach (string filePath in fallbackPaths)
     {
-        Debug.LogWarning("Reference search aborted: too many results (>500).");
-        break;
+        string assetPath = filePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
+
+        if (assetPath.EndsWith(".meta"))
+            assetPath = assetPath.Substring(0, assetPath.Length - 5);
+
+        Object obj = AssetDatabase.LoadAssetAtPath<Object>(assetPath);
+        if (obj != null)
+        {
+            if (!results.Assets.Contains(obj))
+                results.Assets.Add(obj);
+        }
+        else
+        {
+            if (!results.NonAssetPaths.Contains(filePath))
+                results.NonAssetPaths.Add(filePath);
+        }
     }
 }
 ```
 
-### Code removed
+### Step 6: Suppress findstr "Cannot open" warnings (already done)
 
-- `RunSearch()` method (~30 lines)
-- `IsMacOS()` method (~4 lines)
-- `CreateInstance<QuickReferenceFinder>()` workaround (instance was only needed
-  to call `RunSearch` which was an instance method to access `IsMacOS()`)
-- findstr/grep error filtering logic
-- Line number parsing (`fileLineNumber`, `colonIndex` logic)
+The existing error filtering suppresses `"Cannot open"` lines from findstr
+stderr. This stays as-is — the warnings are expected and harmless since the C#
+fallback covers those files.
+
+### Step 7: Drop unused line-number parsing
+
+The `fileLineNumber` variable and `colonIndex`-based line number extraction are
+unused (the `resultsLineNumbers` code is commented out). Simplify the output
+parsing:
+
+**Before:**
+```csharp
+int colonIndex = path.IndexOf(':', 3);
+if (colonIndex == -1)
+    continue;
+
+string cleanFilePath = path.Substring(0, colonIndex);
+long fileLineNumber = long.Parse(path.Substring(colonIndex + 1,
+    path.IndexOf(':', colonIndex + 1) - colonIndex - 1));
+```
+
+**After:**
+```csharp
+int colonIndex = path.IndexOf(':', 3);
+if (colonIndex == -1)
+    continue;
+
+string cleanFilePath = path.Substring(0, colonIndex);
+```
+
+Also switch findstr from `/N` (line numbers) to `/M` (filenames only). This
+simplifies output parsing since each line is just a file path with no
+`:lineNumber:content` suffix:
+
+**Before:**
+```csharp
+arguments = $"/C findstr /S /N /C:\"{selectedGuid}\" \"{dataPath}\\*.{ext}\"";
+```
+
+**After:**
+```csharp
+arguments = $"/C findstr /S /M /C:\"{selectedGuid}\" \"{dataPath}\\*.{ext}\"";
+```
+
+Same for grep — switch from `-rn` to `-rl`:
+
+**Before:**
+```csharp
+arguments = $"-c \"grep -rn '{selectedGuid}' --include='*.{ext}' '{dataPath}'\"";
+```
+
+**After:**
+```csharp
+arguments = $"-c \"grep -rl '{selectedGuid}' --include='*.{ext}' '{dataPath}'\"";
+```
+
+With `/M` / `-l` output, each line is just a filepath, so parsing becomes:
+
+```csharp
+string[] matchedFiles = combinedOutput.Split(
+    new[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries);
+
+foreach (string rawPath in matchedFiles)
+{
+    string cleanFilePath = rawPath.Trim();
+    if (string.IsNullOrEmpty(cleanFilePath))
+        continue;
+
+    // ... path normalization and asset loading (unchanged) ...
+}
+```
+
+This is simpler and faster — findstr `/M` also stops searching each file at the
+first match, which avoids redundant output for files with many hits (like the
+98 MB Easy Save asset that has 13 matches).
 
 ---
 
 ## Summary of Changes
 
-| Change | Lines removed | Lines added | Risk |
-|--------|---------------|-------------|------|
-| Remove `RunSearch()` + `IsMacOS()` | ~35 | 0 | Low |
-| Remove process-spawning block in `FindReferencesToString()` | ~15 | 0 | Low |
-| Add `SearchExtensions` + `SearchExtensionSet` constants | 0 | ~8 | Low |
-| Add `ContainsBytes()` helper | 0 | ~20 | Low |
-| Add C# search block in `FindReferencesToString()` | 0 | ~25 | Low |
-| Simplify result processing (no line-number parsing) | ~5 | ~15 | Low |
-| Remove `CreateInstance` workaround | ~3 | 0 | Low |
-| **Net** | **~58** | **~68** | — |
+| # | Change | Risk |
+|---|--------|------|
+| 1 | Extract `SearchExtensions` constant | Low |
+| 2 | Add `ContainsBytes()` helper | Low |
+| 3 | Add `HasNonAsciiChars()` helper | Low |
+| 4 | Add `SearchNonAsciiFiles()` method | Low |
+| 5 | Integrate fallback call in `FindReferencesToString()` | Low |
+| 6 | Switch findstr `/N` → `/M`, grep `-rn` → `-rl` | Low |
+| 7 | Simplify output parsing (drop line-number extraction) | Low |
+
+Net effect: ~10 lines changed in existing code, ~50 lines added (helpers +
+fallback method). No existing functionality removed — the primary findstr/grep
+path is untouched.
