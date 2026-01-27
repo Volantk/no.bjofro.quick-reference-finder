@@ -11,6 +11,14 @@ namespace Bears
 {
     public class QuickReferenceFinder : EditorWindow
     {
+        private static readonly string[] SearchExtensions = {
+            "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta",
+            "shadergraph", "shadersubgraph", "hlsl",
+            "controller", "anim", "overrideController",
+            "lighting", "playable", "signal",
+            "brush", "terrainlayer", "spriteatlas",
+        };
+
         [Serializable]
         public class SearchResults
         {
@@ -145,26 +153,35 @@ namespace Bears
 
             var startTime = DateTime.Now;
 
-            string[] exts = {
-                "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta",
-                "shadergraph", "shadersubgraph", "hlsl",
-                "controller", "anim", "overrideController",
-                "lighting", "playable", "signal",
-                "brush", "terrainlayer", "spriteatlas",
+            string projectDir = Application.dataPath.Substring(0, Application.dataPath.Length - "Assets".Length);
+            string normalizedProjectDir = projectDir.Replace("\\", "/");
+            string[] searchRoots = {
+                Path.Combine(projectDir, "Assets"),
+                Path.Combine(projectDir, "Packages"),
+                Path.Combine(projectDir, "ProjectSettings"),
             };
-            string projectDir = Application.dataPath.Substring(0, Application.dataPath.Length - 7);
 
             // Create a temporary instance to access instance methods
             var window = CreateInstance<QuickReferenceFinder>();
             
-            IEnumerable<Task<string>> assetTasks = exts.Select(ext => window.RunSearch(searchText, Path.Combine(projectDir, "Assets"), ext));
-            IEnumerable<Task<string>> packageTasks = exts.Select(ext => window.RunSearch(searchText, Path.Combine(projectDir, "Packages"), ext));
-            IEnumerable<Task<string>> settingsTasks = exts.Select(ext => window.RunSearch(searchText, Path.Combine(projectDir, "ProjectSettings"), ext));
+            IEnumerable<Task<string>> assetTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[0], ext));
+            IEnumerable<Task<string>> packageTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[1], ext));
+            IEnumerable<Task<string>> settingsTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[2], ext));
 
             Task<string>[] tasks = assetTasks.Concat(packageTasks).Concat(settingsTasks).ToArray();
             Task.WaitAll(tasks);
 
             string combinedOutput = string.Join(Environment.NewLine, tasks.Select(t => t.Result));
+
+            // On Windows, findstr silently skips files with non-ASCII paths.
+            // Search those separately with C#.
+            List<string> fallbackPaths = null;
+            if (!window.IsMacOS())
+            {
+                fallbackPaths = SearchNonAsciiFiles(searchText, searchRoots);
+            }
+
+            DestroyImmediate(window);
 
             var results = new SearchResults
             {
@@ -172,48 +189,22 @@ namespace Bears
                 TargetObject = AssetDatabase.LoadAssetAtPath<Object>(AssetDatabase.GUIDToAssetPath(searchText))
             };
 
-            // implement later.
-            // var resultsLineNumbers = new Dictionary<Object, List<long>>();
-
-            string[] files = combinedOutput.Split(new[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string path in files)
+            // Process findstr/grep results.
+            // Output uses /M (findstr) or -l (grep): one filepath per line, no line numbers.
+            string[] matchedFiles = combinedOutput.Split(new[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawPath in matchedFiles)
             {
-                int colonIndex = path.IndexOf(':', 3);
-                if (colonIndex == -1)
+                string cleanFilePath = rawPath.Trim();
+                if (string.IsNullOrEmpty(cleanFilePath))
                     continue;
 
-                string cleanFilePath = path.Substring(0, colonIndex);
-                long fileLineNumber = long.Parse(path.Substring(colonIndex + 1, path.IndexOf(':', colonIndex + 1) - colonIndex - 1));
-
-                // Normalize paths and convert to project-relative path.
-                // Using the project root (parent of Assets/) so that both
-                // Assets/ and Packages/ paths are converted correctly.
-                string normalizedFilePath = cleanFilePath.Replace("\\", "/");
-                string normalizedProjectDir = Application.dataPath.Replace("\\", "/");
-                normalizedProjectDir = normalizedProjectDir.Substring(0, normalizedProjectDir.Length - "Assets".Length);
-                string assetPath = normalizedFilePath.Replace(normalizedProjectDir, "");
+                string assetPath = cleanFilePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
 
                 // .meta file hits need the suffix stripped to resolve to the owning asset
                 if (assetPath.EndsWith(".meta"))
                     assetPath = assetPath.Substring(0, assetPath.Length - 5);
 
-                Object obj = AssetDatabase.LoadAssetAtPath<Object>(assetPath);
-                if (obj != null)
-                {
-                    if (!results.Assets.Contains(obj))
-                        results.Assets.Add(obj);
-
-                    // if (!resultsLineNumbers.ContainsKey(obj))
-                        // resultsLineNumbers[obj] = new List<long>();
-
-                    // resultsLineNumbers[obj].Add(fileLineNumber);
-                }
-                else
-                {
-                    if (!results.NonAssetPaths.Contains(path))
-                        results.NonAssetPaths.Add(path);
-                }
-
+                AddResultPath(results, assetPath, cleanFilePath);
                 if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
                 {
                     Debug.LogWarning("Reference search aborted: too many results (>500).");
@@ -221,10 +212,27 @@ namespace Bears
                 }
             }
 
+            // Process C# fallback results (Windows only, non-ASCII paths)
+            if (fallbackPaths != null)
+            {
+                foreach (string filePath in fallbackPaths)
+                {
+                    string assetPath = filePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
+
+                    if (assetPath.EndsWith(".meta"))
+                        assetPath = assetPath.Substring(0, assetPath.Length - 5);
+
+                    AddResultPath(results, assetPath, filePath);
+                    if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
+                    {
+                        Debug.LogWarning("Reference search aborted: too many results (>500).");
+                        break;
+                    }
+                }
+            }
+
             var endTime = DateTime.Now;
             var duration = endTime - startTime;
-
-            DestroyImmediate(window);
             
             Debug.Log($"Search for {searchText} completed in <b>{duration.TotalSeconds:F2}</b> seconds. Found {results.Assets.Count} asset references and {results.NonAssetPaths.Count} non-asset references.");
 
@@ -533,6 +541,105 @@ namespace Bears
             }
         }
 
+        /// <summary>
+        /// Adds a resolved asset path to the search results.
+        /// </summary>
+        private static void AddResultPath(SearchResults results, string assetPath, string rawPath)
+        {
+            Object obj = AssetDatabase.LoadAssetAtPath<Object>(assetPath);
+            if (obj != null)
+            {
+                if (!results.Assets.Contains(obj))
+                    results.Assets.Add(obj);
+            }
+            else
+            {
+                if (!results.NonAssetPaths.Contains(rawPath))
+                    results.NonAssetPaths.Add(rawPath);
+            }
+        }
+
+        /// <summary>
+        /// Searches files with non-ASCII paths that findstr on Windows cannot open.
+        /// Returns absolute file paths of matches.
+        /// </summary>
+        private static List<string> SearchNonAsciiFiles(string searchText, string[] searchRoots)
+        {
+            byte[] needle = System.Text.Encoding.ASCII.GetBytes(searchText);
+            var matchedPaths = new List<string>();
+
+            var extensionSet = new HashSet<string>(
+                SearchExtensions.Select(e => "." + e),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (string root in searchRoots)
+            {
+                if (!Directory.Exists(root))
+                    continue;
+
+                foreach (string filePath in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                {
+                    if (!extensionSet.Contains(Path.GetExtension(filePath)))
+                        continue;
+
+                    if (!HasNonAsciiChars(filePath))
+                        continue;
+
+                    try
+                    {
+                        byte[] content = File.ReadAllBytes(filePath);
+                        if (ContainsBytes(content, needle))
+                            matchedPaths.Add(filePath);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"Could not search file: {filePath} ({e.Message})");
+                    }
+                }
+            }
+
+            return matchedPaths;
+        }
+
+        private static bool HasNonAsciiChars(string text)
+        {
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] > 127)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool ContainsBytes(byte[] haystack, byte[] needle)
+        {
+            if (needle.Length == 0 || haystack.Length < needle.Length)
+                return false;
+
+            int end = haystack.Length - needle.Length;
+            byte first = needle[0];
+
+            for (int i = 0; i <= end; i++)
+            {
+                if (haystack[i] != first)
+                    continue;
+
+                bool match = true;
+                for (int j = 1; j < needle.Length; j++)
+                {
+                    if (haystack[i + j] != needle[j])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match)
+                    return true;
+            }
+
+            return false;
+        }
+
         private bool IsMacOS()
         {
             return Application.platform == RuntimePlatform.OSXEditor;
@@ -548,16 +655,16 @@ namespace Bears
                 if (IsMacOS())
                 {
                     // macOS: use grep with bash
-                    // -r = recursive, -n = line numbers, --include = file pattern
+                    // -r = recursive, -l = filenames only, --include = file pattern
                     processName = "/bin/bash";
-                    arguments = $"-c \"grep -rn '{selectedGuid}' --include='*.{ext}' '{dataPath}'\"";
+                    arguments = $"-c \"grep -rl '{selectedGuid}' --include='*.{ext}' '{dataPath}'\"";
                 }
                 else
                 {
                     // Windows: use findstr with cmd
-                    // /S = recursive, /N = line numbers, /C = literal search string
+                    // /S = recursive, /M = filenames only, /C = literal search string
                     processName = "cmd.exe";
-                    arguments = $"/C findstr /S /N /C:\"{selectedGuid}\" \"{dataPath}\\*.{ext}\"";
+                    arguments = $"/C findstr /S /M /C:\"{selectedGuid}\" \"{dataPath}\\*.{ext}\"";
                 }
                 
                 var psi = new System.Diagnostics.ProcessStartInfo(processName, arguments)
