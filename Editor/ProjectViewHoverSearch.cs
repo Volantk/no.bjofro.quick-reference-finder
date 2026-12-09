@@ -1,5 +1,8 @@
+using System;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
 
 namespace Bears
@@ -7,17 +10,23 @@ namespace Bears
     /// <summary>
     /// Draws a quick reference-search icon button when hovering assets in the Unity Project window.
     /// Toggleable from the Quick Reference Finder window and persisted in EditorPrefs.
+    /// Uses UIElements PointerMoveEvent/PointerLeaveEvent on ProjectBrowser.rootVisualElement so the
+    /// Project window only repaints while the pointer is actively moving over it (zero idle overhead).
     /// </summary>
     [InitializeOnLoad]
     internal static class ProjectViewHoverSearch
     {
         private const string PrefKey = "QRF_ProjectHoverButton";
+        private const double MinRepaintIntervalSec = 1.0 / 60.0;
 
         private static bool _enabled;
-        private static string _hoveredGuid;
+        private static bool _pointerInsideProject;
+        private static double _lastRepaintTime;
+        private static Vector2 _lastPointerPos;
         private static Texture _searchIcon;
         private static GUIStyle _buttonStyle;
         private static readonly GUIContent _buttonContent = new GUIContent();
+        private static readonly HashSet<int> _hookedWindowIds = new HashSet<int>();
 
         static ProjectViewHoverSearch()
         {
@@ -27,6 +36,7 @@ namespace Bears
             _enabled = EditorPrefs.GetBool(PrefKey, true);
             EditorApplication.projectWindowItemOnGUI -= OnProjectWindowItemGUI;
             EditorApplication.projectWindowItemOnGUI += OnProjectWindowItemGUI;
+            EditorApplication.delayCall += HookAllOpenProjectBrowsers;
         }
 
         internal static bool Enabled
@@ -38,10 +48,80 @@ namespace Bears
                     return;
 
                 _enabled = value;
-                _hoveredGuid = null;
+                _pointerInsideProject = false;
                 EditorPrefs.SetBool(PrefKey, value);
+                if (value)
+                    HookAllOpenProjectBrowsers();
                 EditorApplication.RepaintProjectWindow();
             }
+        }
+
+        private static void HookAllOpenProjectBrowsers()
+        {
+            if (!_enabled)
+                return;
+
+            Type pbType = typeof(Editor).Assembly.GetType("UnityEditor.ProjectBrowser");
+            if (pbType == null)
+                return;
+
+            Object[] windows = Resources.FindObjectsOfTypeAll(pbType);
+            for (int i = 0; i < windows.Length; i++)
+            {
+                if (windows[i] is EditorWindow win)
+                    EnsureWindowHooked(win);
+            }
+        }
+
+        private static void EnsureWindowHooked(EditorWindow win)
+        {
+            if (win == null)
+                return;
+
+            int id = win.GetInstanceID();
+            if (!_hookedWindowIds.Add(id))
+                return;
+
+            win.wantsMouseMove = true;
+
+            VisualElement root = win.rootVisualElement;
+            VisualElement host = root != null ? (root.parent ?? root) : null;
+            if (host == null)
+            {
+                _hookedWindowIds.Remove(id);
+                return;
+            }
+
+            // Register on the panel root (parent of DockArea IMGUIContainer) with TrickleDown, because
+            // IMGUI windows set rootVisualElement.pickingMode = Ignore and never receive pointer events directly.
+            host.RegisterCallback<PointerMoveEvent>(evt =>
+            {
+                if (!_enabled || win == null || EditorWindow.mouseOverWindow != win)
+                    return;
+
+                _pointerInsideProject = true;
+                Vector2 pos = evt.position;
+                if ((pos - _lastPointerPos).sqrMagnitude < 1f)
+                    return;
+
+                double now = EditorApplication.timeSinceStartup;
+                if (now - _lastRepaintTime < MinRepaintIntervalSec)
+                    return;
+
+                _lastPointerPos = pos;
+                _lastRepaintTime = now;
+                win.Repaint();
+            }, TrickleDown.TrickleDown);
+
+            host.RegisterCallback<PointerLeaveEvent>(_ =>
+            {
+                if (win == null)
+                    return;
+
+                _pointerInsideProject = false;
+                if (_enabled)
+                    win.Repaint();
+            }, TrickleDown.TrickleDown);
         }
 
         private static void OnProjectWindowItemGUI(string guid, Rect selectionRect)
@@ -49,29 +129,19 @@ namespace Bears
             if (!_enabled || string.IsNullOrEmpty(guid))
                 return;
 
+            EditorWindow over = EditorWindow.mouseOverWindow;
+            if (over != null && over.GetType().Name == "ProjectBrowser")
+                EnsureWindowHooked(over);
+
             Event evt = Event.current;
             if (evt == null)
                 return;
 
-            bool isMouseInside = selectionRect.Contains(evt.mousePosition);
-
-            // Track hover transitions so the button appears/disappears immediately as the cursor moves.
-            if (evt.type == EventType.MouseMove)
-            {
-                if (isMouseInside && _hoveredGuid != guid)
-                {
-                    _hoveredGuid = guid;
-                    EditorApplication.RepaintProjectWindow();
-                }
-                else if (!isMouseInside && _hoveredGuid == guid)
-                {
-                    _hoveredGuid = null;
-                    EditorApplication.RepaintProjectWindow();
-                }
+            // Hide immediately if pointer left the Project window (prevents a stale icon lingering at the edge).
+            if (!_pointerInsideProject && (over == null || over.GetType().Name != "ProjectBrowser"))
                 return;
-            }
 
-            if (!isMouseInside)
+            if (!selectionRect.Contains(evt.mousePosition))
                 return;
 
             // Only query AssetDatabase for the single hovered item — zero cost on all other visible rows.
