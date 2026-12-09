@@ -15,15 +15,16 @@ https://github.com/Volantk/no.bjofro.quick-reference-finder.git#release
 - **Right-click** one or more assets in the Project window and pick **Assets > Find References In Project (Quick)**.
 - Or open **Tools > Quick Reference Finder** to search by Asset reference or arbitrary text / GUID (min 3 characters).
 - **Granular inspection**: click the foldout arrow (`▸`) next to any matched asset — or **Expand All** — to see the exact reference sites inside the file:
-  - **Scenes & Prefabs**: full GameObject hierarchy path, resolved C# script class name (`MyScript (Script)`), component type and serialized property (`MeshRenderer · m_Materials[0]`), `PrefabInstance` entries, and nested Prefab / FBX override child paths (`Driver/Driver_Hat · SkinnedMeshRenderer · m_Materials.Array.data[0]`).
+  - **Scenes & Prefabs**: indented visual hierarchy tree grouping shared parents (with dense containers auto-collapsed when a file has >30 matches), resolved C# script class names (`MyScript (Script)`), component types and serialized properties (`MeshRenderer · m_Materials[0]`), `PrefabInstance` entries, and nested Prefab / FBX override child paths (`Driver/Driver_Hat · SkinnedMeshRenderer · m_Materials.Array.data[0]`).
   - **Materials**: shader texture property slot (`Material · _MainTex`).
   - **Models (`.fbx`, etc.)**: catches both explicit `.meta` `externalObjects` mappings and legacy name-based `ModelImporter` material resolution.
   - **Shaders / Text / `.meta`**: matching line number and context snippet.
 - **Click any granular row to navigate**:
   - **Open scene**: selects and pings the exact GameObject, component, or `PrefabInstance` in the Hierarchy.
-  - **Closed scene**: pings the `SceneAsset` in the Project window without modifying your open scenes.
+  - **Closed scene**: use **Open Scene** / **Open Additive** under the scene row, single-click a row to ping the `SceneAsset`, or double-click any matching row to open the scene and jump straight to that object.
   - **Prefab**: opens Prefab Stage and selects the exact matching child GameObject.
   - **Sub-asset / Shader / Text**: selects the sub-asset in the Inspector or opens the file at the matching line.
+- **Chained search**: click the magnifying-glass button next to any result asset to immediately search for references to that asset (e.g. Texture → Material → Prefab → Scene).
 - **Search History**: past searches stay in the left panel with reference counts (0-reference entries are highlighted red for quick cleanup).
 - **Rebuild Index (`↻`)**: clears and rebuilds the persistent GUID index if needed.
 
@@ -65,5 +66,5 @@ List<ReferenceMatchDetail> details = results.GetDetails(results.Assets[0]);
 ## Platform Support & Limits
 
 - **Windows & macOS**: 100% pure C# + Unity Editor API (no external `findstr`/`grep` processes, native Unicode path support). Requires Unity 2022.3 or newer.
-- **Result cap**: capped at 500 matching files per search and 250 granular entries per expanded file to keep the UI responsive on wide queries.
+- **Result cap**: capped at 500 matching files per search and 1,000 granular entries per expanded file (virtualized with viewport culling so large result trees stay responsive).
 - **Binary `.asset` files**: binary-serialized assets (e.g. `TerrainData`) cannot be text-searched; YAML-serialized assets (Force Text serialization) are fully supported.
