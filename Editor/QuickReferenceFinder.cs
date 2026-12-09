@@ -13,6 +13,7 @@ namespace Bears
     {
         private static readonly string[] SearchExtensions = {
             "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta",
+            "vfx", "vfxoperator",
             "shadergraph", "shadersubgraph", "hlsl",
             "controller", "anim", "overrideController",
             "lighting", "playable", "signal",
@@ -92,6 +93,14 @@ namespace Bears
 
             for (int i = 0; i < modelGuids.Length; i++)
             {
+                if (!_suppressProgressBar && EditorUtility.DisplayCancelableProgressBar(
+                    "Quick Reference Finder",
+                    $"Checking model importers\u2026 ({i}/{modelGuids.Length})",
+                    (float)i / modelGuids.Length))
+                {
+                    break;
+                }
+
                 string modelPath = AssetDatabase.GUIDToAssetPath(modelGuids[i]);
 
                 GameObject modelRoot = AssetDatabase.LoadAssetAtPath<GameObject>(modelPath);
@@ -114,6 +123,8 @@ namespace Bears
                 }
                 nextModel:;
             }
+            if (!_suppressProgressBar)
+                EditorUtility.ClearProgressBar();
 
             return results;
         }
@@ -169,7 +180,34 @@ namespace Bears
             IEnumerable<Task<string>> settingsTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[2], ext));
 
             Task<string>[] tasks = assetTasks.Concat(packageTasks).Concat(settingsTasks).ToArray();
-            Task.WaitAll(tasks);
+
+            // Poll tasks with a cancelable progress bar
+            int totalTasks = tasks.Length;
+            while (true)
+            {
+                int completed = tasks.Count(t => t.IsCompleted);
+                if (completed >= totalTasks)
+                    break;
+
+                if (!_suppressProgressBar)
+                {
+                    bool canceled = EditorUtility.DisplayCancelableProgressBar(
+                        "Quick Reference Finder",
+                        $"Searching files\u2026 ({completed}/{totalTasks} tasks)",
+                        (float)completed / totalTasks);
+
+                    if (canceled)
+                    {
+                        EditorUtility.ClearProgressBar();
+                        Debug.Log("Reference search canceled by user.");
+                        return new SearchResults { SearchText = searchText };
+                    }
+                }
+
+                System.Threading.Thread.Sleep(50);
+            }
+            if (!_suppressProgressBar)
+                EditorUtility.ClearProgressBar();
 
             string combinedOutput = string.Join(Environment.NewLine, tasks.Select(t => t.Result));
 
@@ -201,8 +239,14 @@ namespace Bears
                 string assetPath = cleanFilePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
 
                 // .meta file hits need the suffix stripped to resolve to the owning asset
-                if (assetPath.EndsWith(".meta"))
+                bool wasMeta = assetPath.EndsWith(".meta");
+                if (wasMeta)
                     assetPath = assetPath.Substring(0, assetPath.Length - 5);
+
+                // A .meta file always contains its own asset's GUID — skip this
+                // self-identity match so assets don't appear to reference themselves.
+                if (wasMeta && AssetDatabase.AssetPathToGUID(assetPath) == searchText)
+                    continue;
 
                 AddResultPath(results, assetPath, cleanFilePath);
                 if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
@@ -219,8 +263,13 @@ namespace Bears
                 {
                     string assetPath = filePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
 
-                    if (assetPath.EndsWith(".meta"))
+                    bool wasMeta = assetPath.EndsWith(".meta");
+                    if (wasMeta)
                         assetPath = assetPath.Substring(0, assetPath.Length - 5);
+
+                    // Skip .meta self-identity (same fix as main loop above)
+                    if (wasMeta && AssetDatabase.AssetPathToGUID(assetPath) == searchText)
+                        continue;
 
                     AddResultPath(results, assetPath, filePath);
                     if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
@@ -238,6 +287,9 @@ namespace Bears
 
             return results;
         }
+
+        /// When true, inner methods skip their own progress bars (a batch caller is showing overall progress).
+        private static bool _suppressProgressBar;
 
         [SerializeField] private string searchTargetGuid = "";
         [SerializeField] private Object searchTargetObject;
@@ -391,18 +443,26 @@ namespace Bears
                         {
                             var res = allSearchResults[i];
 
+                            int refCount = res.Assets.Count + res.NonAssetPaths.Count;
                             string searchLabel = res.TargetObject != null
                                 ? $"{res.TargetObject.name} ({res.TargetObject.GetType().Name})"
                                 : $"\"{res.SearchText}\"";
 
                             using (var scope = new EditorGUILayout.HorizontalScope())
                             {
+                                if (refCount == 0)
+                                    GUI.color = new Color(1f, 0.5f, 0.5f);
+
                                 var guiContent = new GUIContent(searchLabel, $"\"{res.SearchText}\"\n{res.SearchTime:U}");
                             
-                                if (GUILayout.Toggle(allSearchResults.Count > 1 && _displayedResults == res, guiContent, leftButtonStyle, GUILayout.Width(leftPanelWidth - 20 - 25)))
+                                if (GUILayout.Toggle(allSearchResults.Count > 1 && _displayedResults == res, guiContent, leftButtonStyle, GUILayout.Width(leftPanelWidth - 50)))
                                 {
                                     _displayedResults = res;
                                 }
+
+                                GUILayout.Label(refCount.ToString(), EditorStyles.miniLabel, GUILayout.Width(20));
+
+                                GUI.color = Color.white;
 
                                 if (GUILayout.Button("X", GUILayout.Width(20)))
                                 {
@@ -713,21 +773,32 @@ namespace Bears
         
         private void FindReferencesToAllSelectedObjects()
         {
-            bool canceled;
-
             string[] assetGUIDs = Selection.assetGUIDs;
-            
-            foreach (string guid in assetGUIDs)
+
+            _suppressProgressBar = true;
+            try
             {
-                canceled = EditorUtility.DisplayCancelableProgressBar("Searching References", $"{AssetDatabase.GUIDToAssetPath(guid)}", Array.IndexOf(assetGUIDs, guid) / (float)assetGUIDs.Length);
-                
-                if (canceled)
-                    break;
-                
-                AddAndDisplayResults(FindReferencesToString(guid));
+                for (int i = 0; i < assetGUIDs.Length; i++)
+                {
+                    string guid = assetGUIDs[i];
+                    string assetPath = AssetDatabase.GUIDToAssetPath(guid);
+
+                    bool canceled = EditorUtility.DisplayCancelableProgressBar(
+                        "Quick Reference Finder",
+                        $"Searching {i + 1}/{assetGUIDs.Length}: {assetPath}",
+                        (float)i / assetGUIDs.Length);
+
+                    if (canceled)
+                        break;
+
+                    AddAndDisplayResults(FindReferencesToString(guid));
+                }
             }
-            
-            EditorUtility.ClearProgressBar();
+            finally
+            {
+                _suppressProgressBar = false;
+                EditorUtility.ClearProgressBar();
+            }
         }
     }
 }
