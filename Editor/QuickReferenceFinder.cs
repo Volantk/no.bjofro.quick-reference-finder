@@ -619,6 +619,7 @@ namespace Bears
         static GUIStyle countBadgeStyle;
         static Texture _gameObjectIcon;
         static Texture _prefabIcon;
+        static Texture _searchIcon;
 
         private static void InitStyles()
         {
@@ -696,6 +697,9 @@ namespace Bears
 
             if (_prefabIcon == null)
                 _prefabIcon = EditorGUIUtility.IconContent("Prefab Icon")?.image;
+
+            if (_searchIcon == null)
+                _searchIcon = EditorGUIUtility.IconContent("Search Icon")?.image;
         }
         
         private void OnEnable()
@@ -966,6 +970,8 @@ namespace Bears
                     }
                     EditorGUILayout.EndHorizontal();
 
+                    Object pendingChainSearch = null;
+
                     using (var scope = new EditorGUILayout.VerticalScope("box"))
                     {
                         for (int i = 0; i < assets.Count; i++)
@@ -974,8 +980,15 @@ namespace Bears
                             if (obj == null)
                                 continue;
 
-                            DrawAssetResultRow(results, obj);
+                            if (DrawAssetResultRow(results, obj))
+                                pendingChainSearch = obj;
                         }
+                    }
+
+                    if (pendingChainSearch != null)
+                    {
+                        searchTargetObject = pendingChainSearch;
+                        AddAndDisplayResults(FindReferencesToAsset(pendingChainSearch));
                     }
                 }
 
@@ -1058,11 +1071,13 @@ namespace Bears
 
         /// <summary>
         /// Draws a single asset result row with a lazy-loaded foldout showing granular in-asset reference sites.
+        /// Returns true if the user clicked the chained-search button for this asset.
         /// </summary>
-        private void DrawAssetResultRow(SearchResults results, Object obj)
+        private bool DrawAssetResultRow(SearchResults results, Object obj)
         {
             string assetPath = AssetDatabase.GetAssetPath(obj);
             bool expanded = results.IsExpanded(assetPath);
+            bool searchClicked = false;
 
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -1083,10 +1098,18 @@ namespace Bears
                         countBadgeStyle,
                         GUILayout.Width(28f));
                 }
+
+                GUIContent searchBtnContent = _searchIcon != null
+                    ? new GUIContent(_searchIcon, $"Find references to {obj.name}")
+                    : new GUIContent("\u2315", $"Find references to {obj.name}");
+                if (GUILayout.Button(searchBtnContent, EditorStyles.miniButton, GUILayout.Width(24f), GUILayout.Height(EditorGUIUtility.singleLineHeight)))
+                {
+                    searchClicked = true;
+                }
             }
 
             if (!expanded)
-                return;
+                return searchClicked;
 
             List<ReferenceMatchDetail> details = results.GetDetailsForPath(assetPath);
             if (details == null || details.Count == 0)
@@ -1096,7 +1119,7 @@ namespace Bears
                     GUILayout.Space(22f);
                     GUILayout.Label("No granular entries found in file.", EditorStyles.centeredGreyMiniLabel);
                 }
-                return;
+                return searchClicked;
             }
 
             bool isClosedScene = assetPath.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)
@@ -1153,6 +1176,7 @@ namespace Bears
             }
 
             GUILayout.Space(3f);
+            return searchClicked;
         }
 
         private const float TreeBaseIndent = 20f;
