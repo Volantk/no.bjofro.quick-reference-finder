@@ -170,6 +170,17 @@ namespace Bears
                 return;
             }
 
+            if ((evt.type == EventType.ContextClick || (evt.type == EventType.MouseDown && evt.button == 1)) && isButtonHover)
+            {
+                evt.Use();
+                var menu = new GenericMenu();
+                menu.AddItem(new GUIContent("Hide Hover Search Button"), false, () => Enabled = false);
+                menu.AddSeparator(string.Empty);
+                menu.AddItem(new GUIContent("Open Quick Reference Finder"), false, QuickReferenceFinder.ShowWindow);
+                menu.ShowAsContext();
+                return;
+            }
+
             if (evt.type != EventType.Repaint)
                 return;
 
@@ -217,7 +228,7 @@ namespace Bears
             if (isButtonHover)
             {
                 _buttonContent.text = string.Empty;
-                _buttonContent.tooltip = "Find References In Project (Quick)";
+                _buttonContent.tooltip = "Find References In Project (Quick)\nRight-click to hide";
                 GUI.Label(buttonRect, _buttonContent, GUIStyle.none);
             }
         }
