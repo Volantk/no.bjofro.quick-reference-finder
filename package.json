@@ -1,6 +1,6 @@
 {
   "name": "no.bjofro.quick-reference-finder",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "displayName": "Bear's Quick Reference Finder",
   "description": "Fast indexed asset, GUID, and text reference finder with granular scene/prefab hierarchy inspection.",
   "unity": "2022.3",

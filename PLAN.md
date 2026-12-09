@@ -1,5 +1,13 @@
 # QuickReferenceFinder — Changelog & Notes
 
+## v0.6.0
+
+### Project window hover button, async Pass 2 deep enrichment & orphaned override detection (`3d46b93`..`8cb4213`)
+- Added `Editor/ProjectViewHoverSearch.cs`: toggleable magnifying-glass search icon when hovering assets in the Project window (list and grid views), driven by `EditorPanelRootElement` `PointerMoveEvent`/`PointerLeaveEvent` (zero idle repaints), with a right-click context menu to hide it directly and a toggle in the Quick Reference Finder window (`EditorPrefs`).
+- Split `ReferenceDetailParser` into background-safe raw YAML/text parsing (`ParseFileRawOnWorker`) and main-thread Unity-API finalization (`FinalizeRawDataOnMainThread`).
+- Added automatic async Pass 2 enrichment in `QuickReferenceFinder`: Pass 1 returns matched assets immediately (~1 ms indexed), while Pass 2 parses matched files off the main thread and streams finalized counts and trees back within a 4 ms/frame main-thread budget.
+- Added `ReferenceDetailKind.OrphanedPrefabOverride` detection for stale Prefab Variant / PrefabInstance overrides whose target `fileID` no longer exists in the source asset, surfaced with amber `orphaned` badges and explanatory tooltips.
+
 ## v0.5.0
 
 ### Hierarchy tree UI, scene loading, chained search & virtualized rendering (`1bf0d59`..`2749c05`)

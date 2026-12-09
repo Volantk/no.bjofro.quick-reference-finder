@@ -13,9 +13,9 @@ https://github.com/Volantk/no.bjofro.quick-reference-finder.git#release
 ## Usage
 
 - **Right-click** one or more assets in the Project window and pick **Assets > Find References In Project (Quick)**.
-- **Project window hover button**: hover any asset in the Project window (list or grid view) and click the quick magnifying-glass icon to search immediately. Toggle it on/off anytime with the Project icon button in the Quick Reference Finder window.
+- **Project window hover button**: hover any asset in the Project window (list or grid view) and click the quick magnifying-glass icon to search immediately. Toggle it on/off with the Project icon button in the Quick Reference Finder window, or right-click the hover icon to hide it directly.
 - Or open **Tools > Quick Reference Finder** to search by Asset reference or arbitrary text / GUID (min 3 characters).
-- **Granular inspection**: click the foldout arrow (`▸`) next to any matched asset — or **Expand All** — to see the exact reference sites inside the file:
+- **Two-pass granular inspection**: Pass 1 returns all matching assets immediately (~1 ms indexed); Pass 2 automatically enriches each matched file in the background, streaming exact reference counts and **orphaned Prefab override** flags (`orphaned` amber badge when a stale YAML override targets a deleted/renamed object in a source prefab or FBX) directly onto result rows without hitching the Editor. Click the foldout arrow (`▸`) — or **Expand All** — to inspect:
   - **Scenes & Prefabs**: indented visual hierarchy tree grouping shared parents (with dense containers auto-collapsed when a file has >30 matches), resolved C# script class names (`MyScript (Script)`), component types and serialized properties (`MeshRenderer · m_Materials[0]`), `PrefabInstance` entries, and nested Prefab / FBX override child paths (`Driver/Driver_Hat · SkinnedMeshRenderer · m_Materials.Array.data[0]`).
   - **Materials**: shader texture property slot (`Material · _MainTex`).
   - **Models (`.fbx`, etc.)**: catches both explicit `.meta` `externalObjects` mappings and legacy name-based `ModelImporter` material resolution.
@@ -53,16 +53,17 @@ List<ReferenceMatchDetail> details = results.GetDetails(results.Assets[0]);
 
 - **Persistent inverted GUID index (`Library/QuickReferenceFinder.idx`)**: 32-character asset GUID searches hit an in-memory inverted index (~3 MB for ~24k files) that persists across domain reloads and Editor restarts. It updates incrementally via `AssetPostprocessor.OnPostprocessAllAssets` and reconciles modified file timestamps when the Editor regains focus. `ModelImporter` material dependencies are cached per model using `AssetDatabase.GetAssetDependencyHash` + `AssetDatabase.GetDependencies` without loading model meshes into memory.
 - **Pure-C# parallel scanner**: arbitrary free-text searches (and initial index builds) run in pure C# across dedicated worker threads using pooled buffers and Boyer-Moore-Horspool byte search, skipping binary `.asset` files and large `Texture2DArray` / `Texture3D` / `Mesh` hex blobs.
-- **On-demand detail parsing**: granular YAML/text parsing only runs on the specific asset(s) you expand, keeping searches sub-millisecond while still resolving full hierarchy paths and `GlobalObjectId` navigation targets.
+- **Two-pass async detail enrichment**: Pass 1 answers which assets reference the target in < 1 ms from the inverted index; Pass 2 parses matched YAML/text files on background threads and drains `GlobalObjectId` / script-name / orphaned-override finalization on the main thread within a 4 ms/frame budget, so live counts and trees populate with zero Editor stalls.
 
 ## Layout
 
 | File | Role |
 |---|---|
-| `Editor/QuickReferenceFinder.cs` | EditorWindow UI, context menu, search history, public static API, and expandable granular result rows. |
+| `Editor/QuickReferenceFinder.cs` | EditorWindow UI, context menu, search history, public static API, async Pass 2 enrichment runner, and virtualized granular result tree. |
 | `Editor/ReferenceIndex.cs` | Persistent incremental inverted GUID index, `AssetPostprocessor` hook, and cached `ModelImporter` material dependency lookup. |
 | `Editor/ReferenceFileScanner.cs` | Pure-C# multi-threaded Boyer-Moore-Horspool scanner, directory enumerator, and binary/blob `.asset` header filter. |
-| `Editor/ReferenceDetailParser.cs` | On-demand YAML/JSON/text parser for hierarchy paths, script/property names, nested prefab overrides, and `GlobalObjectId` Editor navigation. |
+| `Editor/ReferenceDetailParser.cs` | Background-capable YAML/JSON/text parser for hierarchy paths, script/property names, nested & orphaned prefab overrides, and `GlobalObjectId` Editor navigation. |
+| `Editor/ProjectViewHoverSearch.cs` | Toggleable Project window hover search button (list & grid views) using `EditorPanelRootElement` pointer callbacks and a right-click hide menu. |
 
 ## Platform Support & Limits
 
