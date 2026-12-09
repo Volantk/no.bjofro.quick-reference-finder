@@ -771,45 +771,59 @@ namespace Bears
             using (var vs = new EditorGUILayout.VerticalScope("box"))
             {
                 var labelWidth = 60;
+                float btnH = EditorGUIUtility.singleLineHeight;
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     EditorGUIUtility.labelWidth = labelWidth;
 
                     searchTargetObject = EditorGUILayout.ObjectField("Asset", searchTargetObject, typeof(Object), false);
 
-                    GUI.enabled = searchTargetObject;
-                    GUI.color   = Color.yellow;
-                    if (GUILayout.Button("Search", GUILayout.Width(90)))
+                    bool canSearchAsset = searchTargetObject != null;
+                    GUI.enabled = canSearchAsset;
+                    GUIContent assetSearchContent = _searchIcon != null
+                        ? new GUIContent(_searchIcon, canSearchAsset ? $"Find references to {searchTargetObject.name}" : "Select an asset to search")
+                        : new GUIContent("\u2315", "Find references to asset");
+                    if (GUILayout.Button(assetSearchContent, EditorStyles.miniButton, GUILayout.Width(26f), GUILayout.Height(btnH)))
                     {
                         AddAndDisplayResults(FindReferencesToAsset(searchTargetObject));
                     }
-
-                    GUI.color   = Color.white;
                     GUI.enabled = true;
+
+                    if (GUILayout.Button(new GUIContent("\u21BB", "Rebuild persistent GUID reference index"), EditorStyles.miniButton, GUILayout.Width(26f), GUILayout.Height(btnH)))
+                    {
+                        ReferenceIndex.Invalidate();
+                        string[] roots = ReferenceFileScanner.GetSearchRoots(out string normRoot);
+                        EnsureIndexUpToDate(roots, normRoot);
+                    }
                 }
 
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     EditorGUIUtility.labelWidth = labelWidth;
 
+                    GUI.SetNextControlName("QRF_TextField");
                     searchTargetGuid = EditorGUILayout.TextField("Text/guid", searchTargetGuid);
 
-                    GUI.enabled = searchTargetGuid != null && searchTargetGuid.Length >= 3;
-                    GUI.color   = Color.yellow;
-                    if (GUILayout.Button(GUI.enabled ? "Search" : "Min 3 chars!", GUILayout.Width(90)))
+                    bool canSearchText = searchTargetGuid != null && searchTargetGuid.Length >= 3;
+                    bool submitEnter = canSearchText
+                        && Event.current.type == EventType.KeyDown
+                        && (Event.current.keyCode == KeyCode.Return || Event.current.keyCode == KeyCode.KeypadEnter)
+                        && GUI.GetNameOfFocusedControl() == "QRF_TextField";
+
+                    GUI.enabled = canSearchText;
+                    GUIContent textSearchContent = _searchIcon != null
+                        ? new GUIContent(_searchIcon, canSearchText ? $"Search for \"{searchTargetGuid}\"" : "Enter at least 3 characters to search")
+                        : new GUIContent("\u2315", canSearchText ? "Search text/GUID" : "Min 3 chars");
+                    if (GUILayout.Button(textSearchContent, EditorStyles.miniButton, GUILayout.Width(26f), GUILayout.Height(btnH)) || submitEnter)
                     {
+                        if (submitEnter)
+                            Event.current.Use();
                         AddAndDisplayResults(FindReferencesToString(searchTargetGuid));
                     }
-
-                    GUI.color   = Color.white;
                     GUI.enabled = true;
 
-                    if (GUILayout.Button(new GUIContent("\u21BB", "Rebuild persistent GUID reference index"), GUILayout.Width(26)))
-                    {
-                        ReferenceIndex.Invalidate();
-                        string[] roots = ReferenceFileScanner.GetSearchRoots(out string normRoot);
-                        EnsureIndexUpToDate(roots, normRoot);
-                    }
+                    // Spacer matching the rebuild-index button above so both input fields stay aligned
+                    GUILayout.Space(28f);
                 }
             }
 
