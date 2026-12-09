@@ -24,6 +24,83 @@ namespace Bears
             public Object TargetObject;
             public List<Object> Assets = new List<Object>();
             public List<string> NonAssetPaths = new List<string>();
+
+            [NonSerialized] private Dictionary<string, List<ReferenceMatchDetail>> _detailsByPath;
+            [NonSerialized] private HashSet<string> _expandedPaths;
+
+            /// <summary>
+            /// Lazily parses and caches granular reference details for the specified asset within this search.
+            /// </summary>
+            public List<ReferenceMatchDetail> GetDetails(Object asset)
+            {
+                if (asset == null)
+                    return null;
+                string assetPath = AssetDatabase.GetAssetPath(asset);
+                return GetDetailsForPath(assetPath);
+            }
+
+            internal List<ReferenceMatchDetail> GetDetailsForPath(string assetPath)
+            {
+                if (string.IsNullOrEmpty(assetPath))
+                    return null;
+
+                if (_detailsByPath == null)
+                    _detailsByPath = new Dictionary<string, List<ReferenceMatchDetail>>(StringComparer.OrdinalIgnoreCase);
+
+                if (!_detailsByPath.TryGetValue(assetPath, out List<ReferenceMatchDetail> details))
+                {
+                    details = ReferenceDetailParser.ParseAssetDetails(assetPath, SearchText);
+                    _detailsByPath[assetPath] = details;
+                }
+
+                return details;
+            }
+
+            internal bool TryGetCachedDetails(string assetPath, out List<ReferenceMatchDetail> details)
+            {
+                if (_detailsByPath != null && !string.IsNullOrEmpty(assetPath))
+                    return _detailsByPath.TryGetValue(assetPath, out details);
+                details = null;
+                return false;
+            }
+
+            internal bool IsExpanded(string assetPath)
+            {
+                return _expandedPaths != null && _expandedPaths.Contains(assetPath);
+            }
+
+            internal void SetExpanded(string assetPath, bool expanded)
+            {
+                if (string.IsNullOrEmpty(assetPath))
+                    return;
+
+                if (_expandedPaths == null)
+                    _expandedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                if (expanded)
+                    _expandedPaths.Add(assetPath);
+                else
+                    _expandedPaths.Remove(assetPath);
+            }
+
+            internal bool AnyExpanded => _expandedPaths != null && _expandedPaths.Count > 0;
+
+            internal void CollapseAll()
+            {
+                _expandedPaths?.Clear();
+            }
+        }
+
+        /// <summary>
+        /// Parses granular in-asset reference sites (GameObjects, components, properties, lines)
+        /// where the specified asset references searchText.
+        /// </summary>
+        public static List<ReferenceMatchDetail> GetReferenceDetails(Object asset, string searchText)
+        {
+            if (asset == null || !AssetDatabase.Contains(asset))
+                return new List<ReferenceMatchDetail>();
+            string assetPath = AssetDatabase.GetAssetPath(asset);
+            return ReferenceDetailParser.ParseAssetDetails(assetPath, searchText);
         }
 
         [MenuItem("Tools/Quick Reference Finder")]
@@ -515,7 +592,10 @@ namespace Bears
         private Vector2 _leftPanelScroll;
         
         static GUIStyle leftButtonStyle;
-        
+        static GUIStyle detailRowButtonStyle;
+        static GUIStyle detailMetaLabelStyle;
+        static GUIStyle countBadgeStyle;
+
         private static void InitStyles()
         {
             if (leftButtonStyle == null)
@@ -526,13 +606,48 @@ namespace Bears
                     fontSize = 12
                 };
             }
+
+            if (detailRowButtonStyle == null)
+            {
+                detailRowButtonStyle = new GUIStyle(EditorStyles.label)
+                {
+                    alignment = TextAnchor.MiddleLeft,
+                    fontSize = 11,
+                    clipping = TextClipping.Clip,
+                    padding = new RectOffset(4, 4, 2, 2),
+                };
+            }
+
+            if (detailMetaLabelStyle == null)
+            {
+                detailMetaLabelStyle = new GUIStyle(EditorStyles.miniLabel)
+                {
+                    alignment = TextAnchor.MiddleRight,
+                    fontSize = 10,
+                    clipping = TextClipping.Clip,
+                    padding = new RectOffset(4, 4, 2, 2),
+                };
+                Color muted = EditorGUIUtility.isProSkin
+                    ? new Color(0.65f, 0.72f, 0.80f, 1f)
+                    : new Color(0.32f, 0.38f, 0.46f, 1f);
+                detailMetaLabelStyle.normal.textColor = muted;
+            }
+
+            if (countBadgeStyle == null)
+            {
+                countBadgeStyle = new GUIStyle(EditorStyles.centeredGreyMiniLabel)
+                {
+                    alignment = TextAnchor.MiddleRight,
+                    fontSize = 10,
+                };
+            }
         }
         
         private void OnEnable()
         {
+            wantsMouseMove = true;
             Selection.selectionChanged += Repaint;
             Selection.selectionChanged += SetTargetOnSelectionChanged;
-            
         }
 
         private void OnDisable()
@@ -719,8 +834,11 @@ namespace Bears
             
             float width = position.width - leftPanelWidth - 10;
             DrawResultsWithScrollAndButtons(_displayedResults, width);
-            
+
             EditorGUILayout.EndHorizontal();
+
+            if (Event.current.type == EventType.MouseMove && _displayedResults != null && _displayedResults.AnyExpanded)
+                Repaint();
         }
 
         private void AddAndDisplayResults(SearchResults results)
@@ -770,10 +888,24 @@ namespace Bears
                 if (assets.Count > 0)
                 {
                     EditorGUILayout.BeginHorizontal();
-                    EditorGUILayout.LabelField($"Found {assets.Count} references", GUILayout.Width(120));
-                
+                    EditorGUILayout.LabelField($"Found {assets.Count} references", GUILayout.Width(140));
+
                     GUILayout.FlexibleSpace();
-                    if (GUILayout.Button("Select All", GUILayout.Width(100)))
+
+                    bool anyExpanded = results.AnyExpanded;
+                    if (GUILayout.Button(anyExpanded ? "Collapse All" : "Expand All", GUILayout.Width(88)))
+                    {
+                        if (anyExpanded)
+                        {
+                            results.CollapseAll();
+                        }
+                        else
+                        {
+                            ExpandAllAssets(results);
+                        }
+                    }
+
+                    if (GUILayout.Button("Select All", GUILayout.Width(80)))
                     {
                         Selection.objects = results.Assets.ToArray();
                     }
@@ -781,9 +913,13 @@ namespace Bears
 
                     using (var scope = new EditorGUILayout.VerticalScope("box"))
                     {
-                        foreach (var obj in assets)
+                        for (int i = 0; i < assets.Count; i++)
                         {
-                            EditorGUILayout.ObjectField(obj, obj.GetType(), false);
+                            Object obj = assets[i];
+                            if (obj == null)
+                                continue;
+
+                            DrawAssetResultRow(results, obj);
                         }
                     }
                 }
@@ -815,6 +951,165 @@ namespace Bears
                     EditorGUILayout.Space();
                 }
             }
+        }
+
+        /// <summary>
+        /// Expands all matched assets in the search result, parsing granular details with a cancelable
+        /// progress bar if parsing takes longer than a brief threshold.
+        /// </summary>
+        private static void ExpandAllAssets(SearchResults results)
+        {
+            List<Object> assets = results.Assets;
+            var uiTimer = Stopwatch.StartNew();
+            long lastUiUpdateMs = 0;
+            bool showedProgress = false;
+
+            try
+            {
+                for (int i = 0; i < assets.Count; i++)
+                {
+                    Object obj = assets[i];
+                    if (obj == null)
+                        continue;
+
+                    string path = AssetDatabase.GetAssetPath(obj);
+                    if (string.IsNullOrEmpty(path))
+                        continue;
+
+                    long elapsed = uiTimer.ElapsedMilliseconds;
+                    if (elapsed > 150 && elapsed - lastUiUpdateMs >= ProgressBarIntervalMs)
+                    {
+                        lastUiUpdateMs = elapsed;
+                        showedProgress = true;
+                        if (EditorUtility.DisplayCancelableProgressBar(
+                            "Quick Reference Finder",
+                            $"Parsing details\u2026 ({i + 1}/{assets.Count}) {path}",
+                            (float)i / assets.Count))
+                        {
+                            break;
+                        }
+                    }
+
+                    results.GetDetailsForPath(path);
+                    results.SetExpanded(path, true);
+                }
+            }
+            finally
+            {
+                if (showedProgress)
+                    EditorUtility.ClearProgressBar();
+            }
+        }
+
+        /// <summary>
+        /// Draws a single asset result row with a lazy-loaded foldout showing granular in-asset reference sites.
+        /// </summary>
+        private void DrawAssetResultRow(SearchResults results, Object obj)
+        {
+            string assetPath = AssetDatabase.GetAssetPath(obj);
+            bool expanded = results.IsExpanded(assetPath);
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                Rect foldoutRect = GUILayoutUtility.GetRect(14f, EditorGUIUtility.singleLineHeight, GUILayout.Width(14f));
+                bool newExpanded = EditorGUI.Foldout(foldoutRect, expanded, GUIContent.none, true);
+                if (newExpanded != expanded)
+                {
+                    results.SetExpanded(assetPath, newExpanded);
+                    expanded = newExpanded;
+                }
+
+                EditorGUILayout.ObjectField(obj, obj.GetType(), false);
+
+                if (results.TryGetCachedDetails(assetPath, out List<ReferenceMatchDetail> cached) && cached != null)
+                {
+                    GUILayout.Label(
+                        new GUIContent(cached.Count.ToString(), $"{cached.Count} granular reference(s) inside this asset"),
+                        countBadgeStyle,
+                        GUILayout.Width(28f));
+                }
+            }
+
+            if (!expanded)
+                return;
+
+            List<ReferenceMatchDetail> details = results.GetDetailsForPath(assetPath);
+            if (details == null || details.Count == 0)
+            {
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    GUILayout.Space(22f);
+                    GUILayout.Label("No granular entries found in file.", EditorStyles.centeredGreyMiniLabel);
+                }
+                return;
+            }
+
+            bool isClosedScene = assetPath.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)
+                && !ReferenceDetailParser.IsSceneLoaded(assetPath);
+
+            using (new EditorGUILayout.VerticalScope())
+            {
+                if (isClosedScene)
+                {
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        GUILayout.Space(22f);
+                        GUILayout.Label("Scene is not currently open \u2014 open it to jump directly to objects.", EditorStyles.miniLabel);
+                    }
+                }
+
+                for (int d = 0; d < details.Count; d++)
+                {
+                    DrawDetailRow(details[d], d, isClosedScene);
+                }
+            }
+
+            GUILayout.Space(3f);
+        }
+
+        private static void DrawDetailRow(ReferenceMatchDetail detail, int index, bool isClosedScene)
+        {
+            Rect rowRect = EditorGUILayout.GetControlRect(false, 18f);
+            rowRect.xMin += 20f;
+
+            // Subtle alternating row shading & hover highlight
+            bool isHover = rowRect.Contains(Event.current.mousePosition);
+            if (isHover)
+            {
+                Color hoverColor = EditorGUIUtility.isProSkin
+                    ? new Color(0.26f, 0.37f, 0.52f, 0.55f)
+                    : new Color(0.24f, 0.49f, 0.91f, 0.25f);
+                EditorGUI.DrawRect(rowRect, hoverColor);
+            }
+            else if ((index & 1) == 1)
+            {
+                Color stripeColor = EditorGUIUtility.isProSkin
+                    ? new Color(1f, 1f, 1f, 0.03f)
+                    : new Color(0f, 0f, 0f, 0.03f);
+                EditorGUI.DrawRect(rowRect, stripeColor);
+            }
+
+            string rightLabel = detail.GetDetailLabel();
+            string leftLabel = !string.IsNullOrEmpty(detail.DisplayPath) ? detail.DisplayPath : detail.AssetPath;
+            string actionHint = isClosedScene
+                ? "Click to ping Scene asset"
+                : detail.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                    ? "Click to open Prefab Stage and select object"
+                    : "Click to select in Editor";
+            string tooltip = $"{leftLabel}\n{rightLabel}\nLine {detail.LineNumber} \u2014 {actionHint}";
+
+            float rightWidth = Mathf.Min(rowRect.width * 0.46f, Mathf.Max(110f, detailMetaLabelStyle.CalcSize(new GUIContent(rightLabel)).x + 6f));
+            Rect leftRect = new Rect(rowRect.x, rowRect.y, Mathf.Max(40f, rowRect.width - rightWidth), rowRect.height);
+            Rect rightRect = new Rect(leftRect.xMax, rowRect.y, rightWidth, rowRect.height);
+
+            // Handle click on the full row
+            if (GUI.Button(rowRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
+            {
+                ReferenceDetailParser.NavigateToDetail(detail);
+            }
+
+            GUI.Label(leftRect, leftLabel, detailRowButtonStyle);
+            GUI.Label(rightRect, rightLabel, detailMetaLabelStyle);
         }
 
         /// <summary>
