@@ -1274,16 +1274,8 @@ namespace Bears
             if (hasMatches)
             {
                 ReferenceMatchDetail primary = node.Matches[0];
-                string actionHint = isClosedScene
-                    ? "Click to ping Scene asset"
-                    : primary.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
-                        ? "Click to open Prefab Stage and select object"
-                        : "Click to select in Editor";
-                string tooltip = $"{primary.DisplayPath}\n{primary.GetDetailLabel()}\nLine {primary.LineNumber} \u2014 {actionHint}";
-
-                if (GUI.Button(clickRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
-                    ReferenceDetailParser.NavigateToDetail(primary);
-
+                string tooltip = BuildDetailTooltip(primary, isClosedScene);
+                HandleDetailRowClick(clickRect, primary, tooltip, isClosedScene);
                 GUI.Label(labelRect, node.Name, detailRowButtonStyle);
             }
             else
@@ -1357,18 +1349,70 @@ namespace Bears
             rowIndex++;
 
             string label = detail.GetDetailLabel();
-            string actionHint = isClosedScene
-                ? "Click to ping Scene asset"
-                : detail.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
-                    ? "Click to open Prefab Stage and select object"
-                    : "Click to select in Editor";
-            string tooltip = $"{detail.DisplayPath}\n{label}\nLine {detail.LineNumber} \u2014 {actionHint}";
-
-            if (GUI.Button(clickRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
-                ReferenceDetailParser.NavigateToDetail(detail);
+            string tooltip = BuildDetailTooltip(detail, isClosedScene);
+            HandleDetailRowClick(clickRect, detail, tooltip, isClosedScene);
 
             Rect textRect = new Rect(clickRect.x + 4f, clickRect.y, Mathf.Max(20f, clickRect.width - 4f), clickRect.height);
             GUI.Label(textRect, label, detailSubMatchLabelStyle);
+        }
+
+        private static string BuildDetailTooltip(ReferenceMatchDetail detail, bool isClosedScene)
+        {
+            string actionHint = isClosedScene
+                ? "Click to ping Scene asset \u00B7 Double-click to open scene & select"
+                : detail.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                    ? "Click to open Prefab Stage and select object"
+                    : "Click to select in Editor";
+            return $"{detail.DisplayPath}\n{detail.GetDetailLabel()}\nLine {detail.LineNumber} \u2014 {actionHint}";
+        }
+
+        /// <summary>
+        /// Handles single-click navigation and double-click prompt to open an unloaded scene and jump to the object.
+        /// </summary>
+        private static void HandleDetailRowClick(Rect clickRect, ReferenceMatchDetail detail, string tooltip, bool isClosedScene)
+        {
+            Event evt = Event.current;
+            if (isClosedScene
+                && !EditorApplication.isPlaying
+                && evt.type == EventType.MouseDown
+                && evt.button == 0
+                && evt.clickCount == 2
+                && clickRect.Contains(evt.mousePosition))
+            {
+                evt.Use();
+                PromptOpenSceneAndNavigate(detail);
+                return;
+            }
+
+            if (GUI.Button(clickRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
+                ReferenceDetailParser.NavigateToDetail(detail);
+        }
+
+        private static void PromptOpenSceneAndNavigate(ReferenceMatchDetail detail)
+        {
+            string sceneName = System.IO.Path.GetFileNameWithoutExtension(detail.AssetPath);
+            int choice = EditorUtility.DisplayDialogComplex(
+                "Open Scene?",
+                $"\"{sceneName}\" is not currently open.\n\nOpen it and select \"{detail.DisplayPath}\"?",
+                "Open Scene",
+                "Cancel",
+                "Open Additive");
+
+            if (choice == 0)
+            {
+                if (EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+                {
+                    EditorSceneManager.OpenScene(detail.AssetPath, OpenSceneMode.Single);
+                    ReferenceDetailParser.NavigateToDetail(detail);
+                    GUIUtility.ExitGUI();
+                }
+            }
+            else if (choice == 2)
+            {
+                EditorSceneManager.OpenScene(detail.AssetPath, OpenSceneMode.Additive);
+                ReferenceDetailParser.NavigateToDetail(detail);
+                GUIUtility.ExitGUI();
+            }
         }
 
         private static void DrawDetailRow(ReferenceMatchDetail detail, int index, bool isClosedScene)
@@ -1395,22 +1439,13 @@ namespace Bears
 
             string rightLabel = detail.GetDetailLabel();
             string leftLabel = !string.IsNullOrEmpty(detail.DisplayPath) ? detail.DisplayPath : detail.AssetPath;
-            string actionHint = isClosedScene
-                ? "Click to ping Scene asset"
-                : detail.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
-                    ? "Click to open Prefab Stage and select object"
-                    : "Click to select in Editor";
-            string tooltip = $"{leftLabel}\n{rightLabel}\nLine {detail.LineNumber} \u2014 {actionHint}";
+            string tooltip = BuildDetailTooltip(detail, isClosedScene);
 
             float rightWidth = Mathf.Min(rowRect.width * 0.46f, Mathf.Max(110f, detailMetaLabelStyle.CalcSize(new GUIContent(rightLabel)).x + 6f));
             Rect leftRect = new Rect(rowRect.x, rowRect.y, Mathf.Max(40f, rowRect.width - rightWidth), rowRect.height);
             Rect rightRect = new Rect(leftRect.xMax, rowRect.y, rightWidth, rowRect.height);
 
-            // Handle click on the full row
-            if (GUI.Button(rowRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
-            {
-                ReferenceDetailParser.NavigateToDetail(detail);
-            }
+            HandleDetailRowClick(rowRect, detail, tooltip, isClosedScene);
 
             GUI.Label(leftRect, leftLabel, detailRowButtonStyle);
             GUI.Label(rightRect, rightLabel, detailMetaLabelStyle);
