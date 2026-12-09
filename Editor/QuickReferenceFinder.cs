@@ -1,24 +1,20 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
+using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor;
 using UnityEngine;
+using Debug = UnityEngine.Debug;
 using Object = UnityEngine.Object;
 
 namespace Bears
 {
     public class QuickReferenceFinder : EditorWindow
     {
-        private static readonly string[] SearchExtensions = {
-            "prefab", "unity", "mat", "asset", "shader", "cginc", "compute", "meta",
-            "vfx", "vfxoperator",
-            "shadergraph", "shadersubgraph", "hlsl",
-            "controller", "anim", "overrideController",
-            "lighting", "playable", "signal",
-            "brush", "terrainlayer", "spriteatlas",
-        };
+        private const int MaxResults = 500;
+        private const long ProgressBarIntervalMs = 50;
 
         [Serializable]
         public class SearchResults
@@ -162,128 +158,161 @@ namespace Bears
                 return new SearchResults();
             }
 
-            var startTime = DateTime.Now;
+            var stopwatch = Stopwatch.StartNew();
 
-            string projectDir = Application.dataPath.Substring(0, Application.dataPath.Length - "Assets".Length);
-            string normalizedProjectDir = projectDir.Replace("\\", "/");
-            string[] searchRoots = {
-                Path.Combine(projectDir, "Assets"),
-                Path.Combine(projectDir, "Packages"),
-                Path.Combine(projectDir, "ProjectSettings"),
-            };
+            string[] searchRoots = ReferenceFileScanner.GetSearchRoots(out string normalizedProjectDir);
 
-            // Create a temporary instance to access instance methods
-            var window = CreateInstance<QuickReferenceFinder>();
-            
-            IEnumerable<Task<string>> assetTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[0], ext));
-            IEnumerable<Task<string>> packageTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[1], ext));
-            IEnumerable<Task<string>> settingsTasks = SearchExtensions.Select(ext => window.RunSearch(searchText, searchRoots[2], ext));
+            List<string>[] matchedBatches = RunParallelFileScan(
+                searchRoots,
+                new[] { searchText },
+                out bool canceled);
 
-            Task<string>[] tasks = assetTasks.Concat(packageTasks).Concat(settingsTasks).ToArray();
-
-            // Poll tasks with a cancelable progress bar
-            int totalTasks = tasks.Length;
-            while (true)
+            if (canceled)
             {
-                int completed = tasks.Count(t => t.IsCompleted);
-                if (completed >= totalTasks)
-                    break;
+                Debug.Log("Reference search canceled by user.");
+                return new SearchResults { SearchText = searchText };
+            }
 
-                if (!_suppressProgressBar)
+            SearchResults results = BuildSearchResults(searchText, matchedBatches[0], normalizedProjectDir);
+
+            stopwatch.Stop();
+            Debug.Log($"Search for {searchText} completed in <b>{stopwatch.Elapsed.TotalSeconds:F3}</b> seconds. Found {results.Assets.Count} asset references and {results.NonAssetPaths.Count} non-asset references.");
+
+            return results;
+        }
+
+        /// <summary>
+        /// Runs the pure-C# parallel file scanner on a background task while keeping a responsive,
+        /// cancelable progress bar on the main thread.
+        /// </summary>
+        private static List<string>[] RunParallelFileScan(
+            string[] searchRoots,
+            string[] needles,
+            out bool canceled)
+        {
+            canceled = false;
+            int completed = 0;
+            int total = 0;
+
+            using (var cts = new CancellationTokenSource())
+            {
+                Task<List<string>[]> scanTask = Task.Run(() =>
+                    ReferenceFileScanner.SearchFiles(
+                        searchRoots,
+                        needles,
+                        cts.Token,
+                        (done, count) =>
+                        {
+                            Volatile.Write(ref completed, done);
+                            Volatile.Write(ref total, count);
+                        }));
+
+                var uiTimer = Stopwatch.StartNew();
+                long lastUiUpdateMs = -ProgressBarIntervalMs;
+
+                try
                 {
-                    bool canceled = EditorUtility.DisplayCancelableProgressBar(
-                        "Quick Reference Finder",
-                        $"Searching files\u2026 ({completed}/{totalTasks} tasks)",
-                        (float)completed / totalTasks);
-
-                    if (canceled)
+                    // Wait in short slices so the task finishes immediately with no 50ms sleep tail,
+                    // while still keeping the cancelable progress bar responsive.
+                    while (!scanTask.Wait(25))
                     {
-                        EditorUtility.ClearProgressBar();
-                        Debug.Log("Reference search canceled by user.");
-                        return new SearchResults { SearchText = searchText };
+                        if (_suppressProgressBar)
+                            continue;
+
+                        long elapsedMs = uiTimer.ElapsedMilliseconds;
+                        if (elapsedMs - lastUiUpdateMs < ProgressBarIntervalMs)
+                            continue;
+
+                        lastUiUpdateMs = elapsedMs;
+                        int doneNow = Volatile.Read(ref completed);
+                        int totalNow = Volatile.Read(ref total);
+                        float progress = totalNow > 0 ? (float)doneNow / totalNow : 0f;
+                        string info = totalNow > 0
+                            ? $"Scanning files\u2026 ({doneNow}/{totalNow})"
+                            : "Enumerating project files\u2026";
+
+                        if (EditorUtility.DisplayCancelableProgressBar("Quick Reference Finder", info, progress))
+                        {
+                            canceled = true;
+                            cts.Cancel();
+                            try
+                            {
+                                scanTask.Wait(2000);
+                            }
+                            catch (AggregateException)
+                            {
+                                // Expected OperationCanceledException on cancel
+                            }
+                            return null;
+                        }
                     }
+
+                    return scanTask.Result;
                 }
-
-                System.Threading.Thread.Sleep(50);
+                catch (AggregateException ae) when (ae.InnerExceptions.All(e => e is OperationCanceledException))
+                {
+                    canceled = true;
+                    return null;
+                }
+                finally
+                {
+                    if (!_suppressProgressBar)
+                        EditorUtility.ClearProgressBar();
+                }
             }
-            if (!_suppressProgressBar)
-                EditorUtility.ClearProgressBar();
+        }
 
-            string combinedOutput = string.Join(Environment.NewLine, tasks.Select(t => t.Result));
-
-            // On Windows, findstr silently skips files with non-ASCII paths.
-            // Search those separately with C#.
-            List<string> fallbackPaths = null;
-            if (!window.IsMacOS())
-            {
-                fallbackPaths = SearchNonAsciiFiles(searchText, searchRoots);
-            }
-
-            DestroyImmediate(window);
-
+        /// <summary>
+        /// Resolves matched absolute file paths into a SearchResults object, skipping .meta self-identity matches.
+        /// </summary>
+        private static SearchResults BuildSearchResults(
+            string searchText,
+            IList<string> matchedFiles,
+            string normalizedProjectDir)
+        {
+            string targetPath = AssetDatabase.GUIDToAssetPath(searchText);
             var results = new SearchResults
             {
                 SearchText = searchText,
-                TargetObject = AssetDatabase.LoadAssetAtPath<Object>(AssetDatabase.GUIDToAssetPath(searchText))
+                TargetObject = !string.IsNullOrEmpty(targetPath)
+                    ? AssetDatabase.LoadMainAssetAtPath(targetPath)
+                    : null,
             };
 
-            // Process findstr/grep results.
-            // Output uses /M (findstr) or -l (grep): one filepath per line, no line numbers.
-            string[] matchedFiles = combinedOutput.Split(new[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string rawPath in matchedFiles)
+            if (matchedFiles == null || matchedFiles.Count == 0)
+                return results;
+
+            var seenAssets = new HashSet<Object>();
+            var seenNonAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < matchedFiles.Count; i++)
             {
-                string cleanFilePath = rawPath.Trim();
-                if (string.IsNullOrEmpty(cleanFilePath))
+                string rawPath = matchedFiles[i];
+                if (string.IsNullOrEmpty(rawPath))
                     continue;
 
-                string assetPath = cleanFilePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
+                string normalizedPath = rawPath.Replace("\\", "/");
+                string assetPath = normalizedPath.StartsWith(normalizedProjectDir, StringComparison.OrdinalIgnoreCase)
+                    ? normalizedPath.Substring(normalizedProjectDir.Length)
+                    : normalizedPath;
 
                 // .meta file hits need the suffix stripped to resolve to the owning asset
-                bool wasMeta = assetPath.EndsWith(".meta");
+                bool wasMeta = assetPath.EndsWith(".meta", StringComparison.OrdinalIgnoreCase);
                 if (wasMeta)
                     assetPath = assetPath.Substring(0, assetPath.Length - 5);
 
                 // A .meta file always contains its own asset's GUID — skip this
                 // self-identity match so assets don't appear to reference themselves.
-                if (wasMeta && AssetDatabase.AssetPathToGUID(assetPath) == searchText)
+                if (wasMeta && string.Equals(AssetDatabase.AssetPathToGUID(assetPath), searchText, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                AddResultPath(results, assetPath, cleanFilePath);
-                if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
+                AddResultPath(results, assetPath, rawPath, seenAssets, seenNonAssets);
+                if (results.Assets.Count + results.NonAssetPaths.Count >= MaxResults)
                 {
-                    Debug.LogWarning("Reference search aborted: too many results (>500).");
+                    Debug.LogWarning($"Reference search aborted: too many results (>={MaxResults}).");
                     break;
                 }
             }
-
-            // Process C# fallback results (Windows only, non-ASCII paths)
-            if (fallbackPaths != null)
-            {
-                foreach (string filePath in fallbackPaths)
-                {
-                    string assetPath = filePath.Replace("\\", "/").Replace(normalizedProjectDir, "");
-
-                    bool wasMeta = assetPath.EndsWith(".meta");
-                    if (wasMeta)
-                        assetPath = assetPath.Substring(0, assetPath.Length - 5);
-
-                    // Skip .meta self-identity (same fix as main loop above)
-                    if (wasMeta && AssetDatabase.AssetPathToGUID(assetPath) == searchText)
-                        continue;
-
-                    AddResultPath(results, assetPath, filePath);
-                    if (results.Assets.Count + results.NonAssetPaths.Count >= 500)
-                    {
-                        Debug.LogWarning("Reference search aborted: too many results (>500).");
-                        break;
-                    }
-                }
-            }
-
-            var endTime = DateTime.Now;
-            var duration = endTime - startTime;
-            
-            Debug.Log($"Search for {searchText} completed in <b>{duration.TotalSeconds:F2}</b> seconds. Found {results.Assets.Count} asset references and {results.NonAssetPaths.Count} non-asset references.");
 
             return results;
         }
@@ -604,160 +633,24 @@ namespace Bears
         /// <summary>
         /// Adds a resolved asset path to the search results.
         /// </summary>
-        private static void AddResultPath(SearchResults results, string assetPath, string rawPath)
+        private static void AddResultPath(
+            SearchResults results,
+            string assetPath,
+            string rawPath,
+            HashSet<Object> seenAssets,
+            HashSet<string> seenNonAssets)
         {
-            Object obj = AssetDatabase.LoadAssetAtPath<Object>(assetPath);
+            Object obj = AssetDatabase.LoadMainAssetAtPath(assetPath);
             if (obj != null)
             {
-                if (!results.Assets.Contains(obj))
+                if (seenAssets.Add(obj))
                     results.Assets.Add(obj);
             }
             else
             {
-                if (!results.NonAssetPaths.Contains(rawPath))
+                if (seenNonAssets.Add(rawPath))
                     results.NonAssetPaths.Add(rawPath);
             }
-        }
-
-        /// <summary>
-        /// Searches files with non-ASCII paths that findstr on Windows cannot open.
-        /// Returns absolute file paths of matches.
-        /// </summary>
-        private static List<string> SearchNonAsciiFiles(string searchText, string[] searchRoots)
-        {
-            byte[] needle = System.Text.Encoding.ASCII.GetBytes(searchText);
-            var matchedPaths = new List<string>();
-
-            var extensionSet = new HashSet<string>(
-                SearchExtensions.Select(e => "." + e),
-                StringComparer.OrdinalIgnoreCase);
-
-            foreach (string root in searchRoots)
-            {
-                if (!Directory.Exists(root))
-                    continue;
-
-                foreach (string filePath in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-                {
-                    if (!extensionSet.Contains(Path.GetExtension(filePath)))
-                        continue;
-
-                    if (!HasNonAsciiChars(filePath))
-                        continue;
-
-                    try
-                    {
-                        byte[] content = File.ReadAllBytes(filePath);
-                        if (ContainsBytes(content, needle))
-                            matchedPaths.Add(filePath);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogWarning($"Could not search file: {filePath} ({e.Message})");
-                    }
-                }
-            }
-
-            return matchedPaths;
-        }
-
-        private static bool HasNonAsciiChars(string text)
-        {
-            for (int i = 0; i < text.Length; i++)
-            {
-                if (text[i] > 127)
-                    return true;
-            }
-            return false;
-        }
-
-        private static bool ContainsBytes(byte[] haystack, byte[] needle)
-        {
-            if (needle.Length == 0 || haystack.Length < needle.Length)
-                return false;
-
-            int end = haystack.Length - needle.Length;
-            byte first = needle[0];
-
-            for (int i = 0; i <= end; i++)
-            {
-                if (haystack[i] != first)
-                    continue;
-
-                bool match = true;
-                for (int j = 1; j < needle.Length; j++)
-                {
-                    if (haystack[i + j] != needle[j])
-                    {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match)
-                    return true;
-            }
-
-            return false;
-        }
-
-        private bool IsMacOS()
-        {
-            return Application.platform == RuntimePlatform.OSXEditor;
-        }
-
-        private Task<string> RunSearch(string selectedGuid, string dataPath, string ext)
-        {
-            return Task.Run(() =>
-            {
-                string processName;
-                string arguments;
-                
-                if (IsMacOS())
-                {
-                    // macOS: use grep with bash
-                    // -r = recursive, -l = filenames only, --include = file pattern
-                    processName = "/bin/bash";
-                    arguments = $"-c \"grep -rl '{selectedGuid}' --include='*.{ext}' '{dataPath}'\"";
-                }
-                else
-                {
-                    // Windows: use findstr with cmd
-                    // /S = recursive, /M = filenames only, /C = literal search string
-                    processName = "cmd.exe";
-                    arguments = $"/C findstr /S /M /C:\"{selectedGuid}\" \"{dataPath}\\*.{ext}\"";
-                }
-                
-                var psi = new System.Diagnostics.ProcessStartInfo(processName, arguments)
-                {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError  = true,
-                    UseShellExecute        = false,
-                    CreateNoWindow         = true
-                };
-                
-                using (var process = System.Diagnostics.Process.Start(psi))
-                {
-                    string output = process.StandardOutput.ReadToEnd();
-                    string error = process.StandardError.ReadToEnd();
-                    
-                    process.WaitForExit();
-                    
-                    if (!string.IsNullOrEmpty(error))
-                    {
-                        // findstr on Windows emits "FINDSTR: Cannot open <path>" for files
-                        // with non-ASCII characters in their paths (e.g. en-dashes, accents).
-                        // These are non-fatal — findstr continues past them — so filter them out.
-                        string[] errorLines = error.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-                        var fatalErrors = errorLines.Where(line => !line.Contains("Cannot open")).ToArray();
-                        if (fatalErrors.Length > 0)
-                            Debug.LogWarning($"Search error: {string.Join(Environment.NewLine, fatalErrors)}");
-                    }
-                    
-                    // normalize line endings to environment
-                    output = output.Replace("\r\n", Environment.NewLine).Replace("\n", Environment.NewLine);
-                    return output;
-                }
-            });
         }   
         
         private void FindReferencesToSelectedObject()
