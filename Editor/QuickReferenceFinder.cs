@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
 using Object = UnityEngine.Object;
@@ -1108,8 +1109,29 @@ namespace Bears
                     using (new EditorGUILayout.HorizontalScope())
                     {
                         GUILayout.Space(22f);
-                        GUILayout.Label("Scene is not currently open \u2014 open it to jump directly to objects.", EditorStyles.miniLabel);
+                        bool wasEnabled = GUI.enabled;
+                        GUI.enabled = !EditorApplication.isPlaying;
+
+                        string playTip = EditorApplication.isPlaying ? " (unavailable in Play mode)" : string.Empty;
+                        if (GUILayout.Button(new GUIContent("Open Scene", $"Open {assetPath} (prompts to save modified scenes){playTip}"), EditorStyles.miniButtonLeft, GUILayout.Width(86f)))
+                        {
+                            if (EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+                            {
+                                EditorSceneManager.OpenScene(assetPath, OpenSceneMode.Single);
+                                Repaint();
+                            }
+                        }
+
+                        if (GUILayout.Button(new GUIContent("Open Additive", $"Load {assetPath} additively alongside open scenes{playTip}"), EditorStyles.miniButtonRight, GUILayout.Width(96f)))
+                        {
+                            EditorSceneManager.OpenScene(assetPath, OpenSceneMode.Additive);
+                            Repaint();
+                        }
+
+                        GUI.enabled = wasEnabled;
+                        GUILayout.FlexibleSpace();
                     }
+                    GUILayout.Space(2f);
                 }
 
                 List<ReferenceDetailTreeNode> treeRoots = results.GetHierarchyTreeForPath(assetPath);
