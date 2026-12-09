@@ -170,6 +170,19 @@ namespace Bears
         }
 
         /// <summary>
+        /// Opens or focuses the Quick Reference Finder window and runs a reference search for the given asset.
+        /// </summary>
+        internal static void SearchAssetInWindow(Object asset)
+        {
+            if (asset == null || !AssetDatabase.Contains(asset))
+                return;
+
+            QuickReferenceFinder window = GetWindow();
+            window.searchTargetObject = asset;
+            window.AddAndDisplayResults(FindReferencesToAsset(asset));
+        }
+
+        /// <summary>
         /// Finds all references to the specified asset in the project.
         /// </summary>
         /// <param name="asset">The asset to search for</param>
@@ -656,6 +669,7 @@ namespace Bears
         static Texture _gameObjectIcon;
         static Texture _prefabIcon;
         static Texture _searchIcon;
+        static Texture _projectHoverIcon;
 
         private static void InitStyles()
         {
@@ -736,6 +750,10 @@ namespace Bears
 
             if (_searchIcon == null)
                 _searchIcon = EditorGUIUtility.IconContent("Search Icon")?.image;
+
+            if (_projectHoverIcon == null)
+                _projectHoverIcon = EditorGUIUtility.IconContent("Project")?.image
+                    ?? EditorGUIUtility.IconContent("Folder Icon")?.image;
         }
         
         private void OnEnable()
@@ -858,8 +876,23 @@ namespace Bears
                     }
                     GUI.enabled = true;
 
-                    // Spacer matching the rebuild-index button above so both input fields stay aligned
-                    GUILayout.Space(28f);
+                    bool hoverEnabled = ProjectViewHoverSearch.Enabled;
+                    string hoverTip = hoverEnabled
+                        ? "Project View hover search button: ON\nClick to hide the quick search icon when hovering assets in the Project window."
+                        : "Project View hover search button: OFF\nClick to show a quick search icon when hovering assets in the Project window.";
+                    GUIContent hoverContent = _projectHoverIcon != null
+                        ? new GUIContent(_projectHoverIcon, hoverTip)
+                        : new GUIContent("P", hoverTip);
+
+                    Color prevBg = GUI.backgroundColor;
+                    if (hoverEnabled)
+                        GUI.backgroundColor = new Color(0.55f, 0.85f, 1f, 1f);
+
+                    bool newHoverEnabled = GUILayout.Toggle(hoverEnabled, hoverContent, EditorStyles.miniButton, GUILayout.Width(26f), GUILayout.Height(btnH));
+                    GUI.backgroundColor = prevBg;
+
+                    if (newHoverEnabled != hoverEnabled)
+                        ProjectViewHoverSearch.Enabled = newHoverEnabled;
                 }
             }
 

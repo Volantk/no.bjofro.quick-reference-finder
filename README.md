@@ -13,6 +13,7 @@ https://github.com/Volantk/no.bjofro.quick-reference-finder.git#release
 ## Usage
 
 - **Right-click** one or more assets in the Project window and pick **Assets > Find References In Project (Quick)**.
+- **Project window hover button**: hover any asset in the Project window (list or grid view) and click the quick magnifying-glass icon to search immediately. Toggle it on/off anytime with the Project icon button in the Quick Reference Finder window.
 - Or open **Tools > Quick Reference Finder** to search by Asset reference or arbitrary text / GUID (min 3 characters).
 - **Granular inspection**: click the foldout arrow (`▸`) next to any matched asset — or **Expand All** — to see the exact reference sites inside the file:
   - **Scenes & Prefabs**: indented visual hierarchy tree grouping shared parents (with dense containers auto-collapsed when a file has >30 matches), resolved C# script class names (`MyScript (Script)`), component types and serialized properties (`MeshRenderer · m_Materials[0]`), `PrefabInstance` entries, and nested Prefab / FBX override child paths (`Driver/Driver_Hat · SkinnedMeshRenderer · m_Materials.Array.data[0]`).
