@@ -98,15 +98,34 @@ namespace Bears
     }
 
     /// <summary>
+    /// Pre-flattened row for O(visible) viewport-culled IMGUI rendering of large scene/prefab trees and detail lists.
+    /// </summary>
+    internal struct VisibleDetailRow
+    {
+        public ReferenceDetailTreeNode Node;
+        public ReferenceMatchDetail Detail;
+        public int Depth;
+        public bool IsTreeRow;
+        public bool IsSubMatch;
+        public bool IsExpandable;
+        public string LeftLabel;
+        public string RightLabel;
+        public float CachedRightWidth;
+    }
+
+    /// <summary>
     /// Parses a single matched Unity YAML/JSON/text file on demand to extract granular object paths,
     /// component/script names, serialized property names, and fileIDs for direct Editor navigation.
     /// </summary>
     internal static class ReferenceDetailParser
     {
-        private const int MaxDetailsPerFile = 250;
+        internal const int MaxDetailsPerFile = 1000;
+        private const int AutoCollapseSceneThreshold = 30;
+        private const int AutoCollapseDirectChildrenThreshold = 20;
 
         /// <summary>
         /// Groups granular reference details into a visual hierarchy tree by splitting DisplayPath on '/'.
+        /// Auto-collapses very dense container nodes when a scene/prefab has many matches so large results stay scannable.
         /// Returns null when the asset is not a hierarchy asset (so non-hierarchy assets stay flat).
         /// </summary>
         internal static List<ReferenceDetailTreeNode> BuildHierarchyTree(string assetPath, List<ReferenceMatchDetail> details)
@@ -149,7 +168,120 @@ namespace Bears
                 current.Matches.Add(detail);
             }
 
+            if (details.Count > AutoCollapseSceneThreshold)
+            {
+                for (int r = 0; r < roots.Count; r++)
+                    CollapseDenseContainers(roots[r]);
+            }
+
             return roots;
+        }
+
+        private static void CollapseDenseContainers(ReferenceDetailTreeNode node)
+        {
+            if (node.Children.Count > AutoCollapseDirectChildrenThreshold)
+            {
+                node.Expanded = false;
+                return;
+            }
+
+            for (int i = 0; i < node.Children.Count; i++)
+                CollapseDenseContainers(node.Children[i]);
+        }
+
+        /// <summary>
+        /// Flattens the currently expanded nodes of a hierarchy tree into a linear list for virtualized rendering.
+        /// </summary>
+        internal static void FlattenHierarchyTree(List<ReferenceDetailTreeNode> roots, List<VisibleDetailRow> output)
+        {
+            output.Clear();
+            if (roots == null)
+                return;
+
+            for (int i = 0; i < roots.Count; i++)
+                AppendTreeNodeRows(roots[i], 0, output);
+        }
+
+        private static void AppendTreeNodeRows(ReferenceDetailTreeNode node, int depth, List<VisibleDetailRow> output)
+        {
+            bool hasChildren = node.Children.Count > 0;
+            bool hasMatches = node.Matches.Count > 0;
+            bool hasMultipleMatches = node.Matches.Count > 1;
+            bool isExpandable = hasChildren || hasMultipleMatches;
+
+            string rightLabel = null;
+            if (node.Matches.Count == 1)
+                rightLabel = node.Matches[0].GetDetailLabel();
+            else if (hasMultipleMatches)
+                rightLabel = $"{node.Matches.Count} refs";
+            else if (!node.Expanded)
+                rightLabel = $"{node.TotalMatchCount} refs";
+
+            output.Add(new VisibleDetailRow
+            {
+                Node = node,
+                Detail = hasMatches ? node.Matches[0] : null,
+                Depth = depth,
+                IsTreeRow = true,
+                IsSubMatch = false,
+                IsExpandable = isExpandable,
+                LeftLabel = node.Name,
+                RightLabel = rightLabel,
+                CachedRightWidth = -1f,
+            });
+
+            if (!node.Expanded)
+                return;
+
+            if (hasMultipleMatches)
+            {
+                for (int m = 0; m < node.Matches.Count; m++)
+                {
+                    ReferenceMatchDetail match = node.Matches[m];
+                    output.Add(new VisibleDetailRow
+                    {
+                        Node = null,
+                        Detail = match,
+                        Depth = depth + 1,
+                        IsTreeRow = true,
+                        IsSubMatch = true,
+                        IsExpandable = false,
+                        LeftLabel = match.GetDetailLabel(),
+                        RightLabel = null,
+                        CachedRightWidth = -1f,
+                    });
+                }
+            }
+
+            for (int c = 0; c < node.Children.Count; c++)
+                AppendTreeNodeRows(node.Children[c], depth + 1, output);
+        }
+
+        /// <summary>
+        /// Flattens a non-hierarchy detail list into VisibleDetailRow entries for the same virtualized renderer.
+        /// </summary>
+        internal static void FlattenFlatDetails(List<ReferenceMatchDetail> details, List<VisibleDetailRow> output)
+        {
+            output.Clear();
+            if (details == null)
+                return;
+
+            for (int i = 0; i < details.Count; i++)
+            {
+                ReferenceMatchDetail detail = details[i];
+                output.Add(new VisibleDetailRow
+                {
+                    Node = null,
+                    Detail = detail,
+                    Depth = 0,
+                    IsTreeRow = false,
+                    IsSubMatch = false,
+                    IsExpandable = false,
+                    LeftLabel = !string.IsNullOrEmpty(detail.DisplayPath) ? detail.DisplayPath : detail.AssetPath,
+                    RightLabel = detail.GetDetailLabel(),
+                    CachedRightWidth = -1f,
+                });
+            }
         }
 
         private sealed class RawYamlHit
