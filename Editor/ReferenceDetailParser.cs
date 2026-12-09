@@ -69,12 +69,88 @@ namespace Bears
     }
 
     /// <summary>
+    /// Tree node used to display slash-separated scene and prefab hierarchy paths as an indented visual tree.
+    /// </summary>
+    internal sealed class ReferenceDetailTreeNode
+    {
+        public string Name;
+        public readonly List<ReferenceDetailTreeNode> Children = new List<ReferenceDetailTreeNode>();
+        public readonly List<ReferenceMatchDetail> Matches = new List<ReferenceMatchDetail>();
+        public int TotalMatchCount;
+        public bool Expanded = true;
+
+        private Dictionary<string, ReferenceDetailTreeNode> _childMap;
+
+        public ReferenceDetailTreeNode GetOrAddChild(string name)
+        {
+            if (_childMap == null)
+                _childMap = new Dictionary<string, ReferenceDetailTreeNode>(StringComparer.Ordinal);
+
+            if (!_childMap.TryGetValue(name, out ReferenceDetailTreeNode child))
+            {
+                child = new ReferenceDetailTreeNode { Name = name };
+                _childMap[name] = child;
+                Children.Add(child);
+            }
+
+            return child;
+        }
+    }
+
+    /// <summary>
     /// Parses a single matched Unity YAML/JSON/text file on demand to extract granular object paths,
     /// component/script names, serialized property names, and fileIDs for direct Editor navigation.
     /// </summary>
     internal static class ReferenceDetailParser
     {
         private const int MaxDetailsPerFile = 250;
+
+        /// <summary>
+        /// Groups granular reference details into a visual hierarchy tree by splitting DisplayPath on '/'.
+        /// Returns null when the asset is not a hierarchy asset (so non-hierarchy assets stay flat).
+        /// </summary>
+        internal static List<ReferenceDetailTreeNode> BuildHierarchyTree(string assetPath, List<ReferenceMatchDetail> details)
+        {
+            if (details == null || details.Count == 0 || string.IsNullOrEmpty(assetPath))
+                return null;
+
+            bool isHierarchyAsset = assetPath.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)
+                || assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
+
+            if (!isHierarchyAsset)
+                return null;
+
+            var roots = new List<ReferenceDetailTreeNode>();
+            var rootMap = new Dictionary<string, ReferenceDetailTreeNode>(StringComparer.Ordinal);
+
+            for (int i = 0; i < details.Count; i++)
+            {
+                ReferenceMatchDetail detail = details[i];
+                string path = !string.IsNullOrEmpty(detail.DisplayPath)
+                    ? detail.DisplayPath
+                    : Path.GetFileNameWithoutExtension(assetPath);
+
+                string[] segments = path.Split('/');
+                if (!rootMap.TryGetValue(segments[0], out ReferenceDetailTreeNode current))
+                {
+                    current = new ReferenceDetailTreeNode { Name = segments[0] };
+                    rootMap[segments[0]] = current;
+                    roots.Add(current);
+                }
+
+                current.TotalMatchCount++;
+
+                for (int s = 1; s < segments.Length; s++)
+                {
+                    current = current.GetOrAddChild(segments[s]);
+                    current.TotalMatchCount++;
+                }
+
+                current.Matches.Add(detail);
+            }
+
+            return roots;
+        }
 
         private sealed class RawYamlHit
         {

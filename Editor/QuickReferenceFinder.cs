@@ -26,6 +26,7 @@ namespace Bears
             public List<string> NonAssetPaths = new List<string>();
 
             [NonSerialized] private Dictionary<string, List<ReferenceMatchDetail>> _detailsByPath;
+            [NonSerialized] private Dictionary<string, List<ReferenceDetailTreeNode>> _treesByPath;
             [NonSerialized] private HashSet<string> _expandedPaths;
 
             /// <summary>
@@ -54,6 +55,24 @@ namespace Bears
                 }
 
                 return details;
+            }
+
+            internal List<ReferenceDetailTreeNode> GetHierarchyTreeForPath(string assetPath)
+            {
+                if (string.IsNullOrEmpty(assetPath))
+                    return null;
+
+                if (_treesByPath == null)
+                    _treesByPath = new Dictionary<string, List<ReferenceDetailTreeNode>>(StringComparer.OrdinalIgnoreCase);
+
+                if (!_treesByPath.TryGetValue(assetPath, out List<ReferenceDetailTreeNode> tree))
+                {
+                    List<ReferenceMatchDetail> details = GetDetailsForPath(assetPath);
+                    tree = ReferenceDetailParser.BuildHierarchyTree(assetPath, details);
+                    _treesByPath[assetPath] = tree;
+                }
+
+                return tree;
             }
 
             internal bool TryGetCachedDetails(string assetPath, out List<ReferenceMatchDetail> details)
@@ -593,8 +612,12 @@ namespace Bears
         
         static GUIStyle leftButtonStyle;
         static GUIStyle detailRowButtonStyle;
+        static GUIStyle detailAncestorLabelStyle;
         static GUIStyle detailMetaLabelStyle;
+        static GUIStyle detailSubMatchLabelStyle;
         static GUIStyle countBadgeStyle;
+        static Texture _gameObjectIcon;
+        static Texture _prefabIcon;
 
         private static void InitStyles()
         {
@@ -614,8 +637,23 @@ namespace Bears
                     alignment = TextAnchor.MiddleLeft,
                     fontSize = 11,
                     clipping = TextClipping.Clip,
-                    padding = new RectOffset(4, 4, 2, 2),
+                    padding = new RectOffset(2, 4, 1, 1),
                 };
+            }
+
+            if (detailAncestorLabelStyle == null)
+            {
+                detailAncestorLabelStyle = new GUIStyle(EditorStyles.label)
+                {
+                    alignment = TextAnchor.MiddleLeft,
+                    fontSize = 11,
+                    clipping = TextClipping.Clip,
+                    padding = new RectOffset(2, 4, 1, 1),
+                };
+                Color ancestorColor = EditorGUIUtility.isProSkin
+                    ? new Color(0.62f, 0.62f, 0.62f, 1f)
+                    : new Color(0.42f, 0.42f, 0.42f, 1f);
+                detailAncestorLabelStyle.normal.textColor = ancestorColor;
             }
 
             if (detailMetaLabelStyle == null)
@@ -633,6 +671,16 @@ namespace Bears
                 detailMetaLabelStyle.normal.textColor = muted;
             }
 
+            if (detailSubMatchLabelStyle == null)
+            {
+                detailSubMatchLabelStyle = new GUIStyle(detailMetaLabelStyle)
+                {
+                    alignment = TextAnchor.MiddleLeft,
+                    fontSize = 11,
+                    padding = new RectOffset(4, 4, 1, 1),
+                };
+            }
+
             if (countBadgeStyle == null)
             {
                 countBadgeStyle = new GUIStyle(EditorStyles.centeredGreyMiniLabel)
@@ -641,6 +689,12 @@ namespace Bears
                     fontSize = 10,
                 };
             }
+
+            if (_gameObjectIcon == null)
+                _gameObjectIcon = EditorGUIUtility.IconContent("GameObject Icon")?.image;
+
+            if (_prefabIcon == null)
+                _prefabIcon = EditorGUIUtility.IconContent("Prefab Icon")?.image;
         }
         
         private void OnEnable()
@@ -1058,13 +1112,241 @@ namespace Bears
                     }
                 }
 
-                for (int d = 0; d < details.Count; d++)
+                List<ReferenceDetailTreeNode> treeRoots = results.GetHierarchyTreeForPath(assetPath);
+                if (treeRoots != null && treeRoots.Count > 0)
                 {
-                    DrawDetailRow(details[d], d, isClosedScene);
+                    int rowCounter = 0;
+                    for (int r = 0; r < treeRoots.Count; r++)
+                    {
+                        DrawHierarchyTreeNode(treeRoots[r], 0, isClosedScene, ref rowCounter);
+                    }
+                }
+                else
+                {
+                    for (int d = 0; d < details.Count; d++)
+                    {
+                        DrawDetailRow(details[d], d, isClosedScene);
+                    }
                 }
             }
 
             GUILayout.Space(3f);
+        }
+
+        private const float TreeBaseIndent = 20f;
+        private const float TreeStepIndent = 14f;
+        private const float TreeRowHeight = 18f;
+
+        /// <summary>
+        /// Renders a hierarchy tree node on its own indented line with guide lines, grouping shared ancestors
+        /// so deep scene and prefab paths stay clean and scannable.
+        /// </summary>
+        private static void DrawHierarchyTreeNode(
+            ReferenceDetailTreeNode node,
+            int depth,
+            bool isClosedScene,
+            ref int rowIndex)
+        {
+            bool hasChildren = node.Children.Count > 0;
+            bool hasMatches = node.Matches.Count > 0;
+            bool hasMultipleMatches = node.Matches.Count > 1;
+            bool isExpandable = hasChildren || hasMultipleMatches;
+
+            Rect fullRect = EditorGUILayout.GetControlRect(false, TreeRowHeight);
+            Rect rowRect = new Rect(fullRect.x + TreeBaseIndent, fullRect.y, Mathf.Max(40f, fullRect.width - TreeBaseIndent), fullRect.height);
+
+            // Draw subtle vertical tree guide lines for each ancestor level
+            Color guideColor = EditorGUIUtility.isProSkin
+                ? new Color(1f, 1f, 1f, 0.09f)
+                : new Color(0f, 0f, 0f, 0.12f);
+
+            for (int level = 0; level < depth; level++)
+            {
+                float gx = rowRect.x + level * TreeStepIndent + 6f;
+                EditorGUI.DrawRect(new Rect(gx, rowRect.y, 1f, rowRect.height), guideColor);
+            }
+
+            float indentPx = depth * TreeStepIndent;
+            if (depth > 0)
+            {
+                float tickX = rowRect.x + (depth - 1) * TreeStepIndent + 6f;
+                EditorGUI.DrawRect(new Rect(tickX, rowRect.y + rowRect.height * 0.5f, 8f, 1f), guideColor);
+            }
+
+            // Subtle hover & stripe shading on clickable match rows
+            bool isHover = rowRect.Contains(Event.current.mousePosition);
+            if (hasMatches)
+            {
+                if (isHover)
+                {
+                    Color hoverColor = EditorGUIUtility.isProSkin
+                        ? new Color(0.26f, 0.37f, 0.52f, 0.55f)
+                        : new Color(0.24f, 0.49f, 0.91f, 0.25f);
+                    EditorGUI.DrawRect(new Rect(rowRect.x + indentPx, rowRect.y, Mathf.Max(20f, rowRect.width - indentPx), rowRect.height), hoverColor);
+                }
+                else if ((rowIndex & 1) == 1)
+                {
+                    Color stripeColor = EditorGUIUtility.isProSkin
+                        ? new Color(1f, 1f, 1f, 0.025f)
+                        : new Color(0f, 0f, 0f, 0.025f);
+                    EditorGUI.DrawRect(new Rect(rowRect.x + indentPx, rowRect.y, Mathf.Max(20f, rowRect.width - indentPx), rowRect.height), stripeColor);
+                }
+            }
+            else if (isHover)
+            {
+                Color subtleHover = EditorGUIUtility.isProSkin
+                    ? new Color(1f, 1f, 1f, 0.05f)
+                    : new Color(0f, 0f, 0f, 0.05f);
+                EditorGUI.DrawRect(new Rect(rowRect.x + indentPx, rowRect.y, Mathf.Max(20f, rowRect.width - indentPx), rowRect.height), subtleHover);
+            }
+
+            rowIndex++;
+
+            float cursorX = rowRect.x + indentPx;
+
+            // Foldout arrow for nodes with children or multiple matches
+            if (isExpandable)
+            {
+                Rect foldRect = new Rect(cursorX, rowRect.y, 14f, rowRect.height);
+                node.Expanded = EditorGUI.Foldout(foldRect, node.Expanded, GUIContent.none, false);
+                cursorX += 14f;
+            }
+            else
+            {
+                cursorX += 4f;
+            }
+
+            // Icon for matching GameObject / Prefab nodes
+            if (hasMatches)
+            {
+                ReferenceMatchDetail primary = node.Matches[0];
+                Texture icon = (primary.Kind == ReferenceDetailKind.PrefabInstance || primary.Kind == ReferenceDetailKind.PrefabOverride)
+                    ? (_prefabIcon ?? _gameObjectIcon)
+                    : _gameObjectIcon;
+
+                if (icon != null)
+                {
+                    Rect iconRect = new Rect(cursorX, rowRect.y + 2f, 14f, 14f);
+                    GUI.DrawTexture(iconRect, icon, ScaleMode.ScaleToFit);
+                    cursorX += 16f;
+                }
+            }
+
+            // Determine right-side metadata text
+            string rightLabel = null;
+            if (node.Matches.Count == 1)
+                rightLabel = node.Matches[0].GetDetailLabel();
+            else if (hasMultipleMatches)
+                rightLabel = $"{node.Matches.Count} refs";
+            else if (!node.Expanded)
+                rightLabel = $"{node.TotalMatchCount} refs";
+
+            float availableWidth = Mathf.Max(40f, rowRect.xMax - cursorX);
+            float rightWidth = 0f;
+            if (!string.IsNullOrEmpty(rightLabel))
+                rightWidth = Mathf.Min(availableWidth * 0.52f, Mathf.Max(60f, detailMetaLabelStyle.CalcSize(new GUIContent(rightLabel)).x + 6f));
+
+            Rect labelRect = new Rect(cursorX, rowRect.y, Mathf.Max(30f, availableWidth - rightWidth), rowRect.height);
+            Rect clickRect = new Rect(cursorX, rowRect.y, availableWidth, rowRect.height);
+
+            if (hasMatches)
+            {
+                ReferenceMatchDetail primary = node.Matches[0];
+                string actionHint = isClosedScene
+                    ? "Click to ping Scene asset"
+                    : primary.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                        ? "Click to open Prefab Stage and select object"
+                        : "Click to select in Editor";
+                string tooltip = $"{primary.DisplayPath}\n{primary.GetDetailLabel()}\nLine {primary.LineNumber} \u2014 {actionHint}";
+
+                if (GUI.Button(clickRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
+                    ReferenceDetailParser.NavigateToDetail(primary);
+
+                GUI.Label(labelRect, node.Name, detailRowButtonStyle);
+            }
+            else
+            {
+                string tooltip = $"{node.Name} ({node.TotalMatchCount} reference(s) in subtree) \u2014 click to {(node.Expanded ? "collapse" : "expand")}";
+                if (GUI.Button(clickRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
+                    node.Expanded = !node.Expanded;
+
+                GUI.Label(labelRect, node.Name, detailAncestorLabelStyle);
+            }
+
+            if (rightWidth > 0f)
+            {
+                Rect rightRect = new Rect(rowRect.xMax - rightWidth, rowRect.y, rightWidth, rowRect.height);
+                GUI.Label(rightRect, rightLabel, detailMetaLabelStyle);
+            }
+
+            if (!node.Expanded)
+                return;
+
+            // If multiple matches live on this exact GameObject, list each component/property match underneath it
+            if (hasMultipleMatches)
+            {
+                for (int m = 0; m < node.Matches.Count; m++)
+                {
+                    DrawSubMatchRow(node.Matches[m], depth + 1, isClosedScene, ref rowIndex);
+                }
+            }
+
+            for (int c = 0; c < node.Children.Count; c++)
+            {
+                DrawHierarchyTreeNode(node.Children[c], depth + 1, isClosedScene, ref rowIndex);
+            }
+        }
+
+        /// <summary>
+        /// Draws an individual component/property match indented beneath a GameObject that has multiple matches.
+        /// </summary>
+        private static void DrawSubMatchRow(
+            ReferenceMatchDetail detail,
+            int depth,
+            bool isClosedScene,
+            ref int rowIndex)
+        {
+            Rect fullRect = EditorGUILayout.GetControlRect(false, TreeRowHeight);
+            Rect rowRect = new Rect(fullRect.x + TreeBaseIndent, fullRect.y, Mathf.Max(40f, fullRect.width - TreeBaseIndent), fullRect.height);
+
+            Color guideColor = EditorGUIUtility.isProSkin
+                ? new Color(1f, 1f, 1f, 0.09f)
+                : new Color(0f, 0f, 0f, 0.12f);
+
+            for (int level = 0; level < depth; level++)
+            {
+                float gx = rowRect.x + level * TreeStepIndent + 6f;
+                EditorGUI.DrawRect(new Rect(gx, rowRect.y, 1f, rowRect.height), guideColor);
+            }
+
+            float indentPx = depth * TreeStepIndent;
+            float tickX = rowRect.x + (depth - 1) * TreeStepIndent + 6f;
+            EditorGUI.DrawRect(new Rect(tickX, rowRect.y + rowRect.height * 0.5f, 8f, 1f), guideColor);
+
+            Rect clickRect = new Rect(rowRect.x + indentPx, rowRect.y, Mathf.Max(20f, rowRect.width - indentPx), rowRect.height);
+            if (clickRect.Contains(Event.current.mousePosition))
+            {
+                Color hoverColor = EditorGUIUtility.isProSkin
+                    ? new Color(0.26f, 0.37f, 0.52f, 0.55f)
+                    : new Color(0.24f, 0.49f, 0.91f, 0.25f);
+                EditorGUI.DrawRect(clickRect, hoverColor);
+            }
+
+            rowIndex++;
+
+            string label = detail.GetDetailLabel();
+            string actionHint = isClosedScene
+                ? "Click to ping Scene asset"
+                : detail.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                    ? "Click to open Prefab Stage and select object"
+                    : "Click to select in Editor";
+            string tooltip = $"{detail.DisplayPath}\n{label}\nLine {detail.LineNumber} \u2014 {actionHint}";
+
+            if (GUI.Button(clickRect, new GUIContent(string.Empty, tooltip), GUIStyle.none))
+                ReferenceDetailParser.NavigateToDetail(detail);
+
+            Rect textRect = new Rect(clickRect.x + 4f, clickRect.y, Mathf.Max(20f, clickRect.width - 4f), clickRect.height);
+            GUI.Label(textRect, label, detailSubMatchLabelStyle);
         }
 
         private static void DrawDetailRow(ReferenceMatchDetail detail, int index, bool isClosedScene)
