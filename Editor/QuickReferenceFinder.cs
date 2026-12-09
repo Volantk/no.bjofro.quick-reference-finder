@@ -57,72 +57,148 @@ namespace Bears
 
             string selectedPath = AssetDatabase.GetAssetPath(asset);
             string selectedGuid = AssetDatabase.AssetPathToGUID(selectedPath);
-            
+
             SearchResults results = FindReferencesToString(selectedGuid);
 
             // Supplementary: find model assets that resolve to this material
             // through the ModelImporter's name-based material search.
             // These references have no GUID on disk and are invisible to text search.
-            if (asset is Material targetMaterial)
+            if (asset is Material)
             {
-                List<Object> modelRefs = FindModelImporterReferences(targetMaterial);
-                foreach (Object modelRef in modelRefs)
+                var materialTargets = new Dictionary<string, SearchResults>(StringComparer.OrdinalIgnoreCase)
                 {
-                    if (!results.Assets.Contains(modelRef))
-                        results.Assets.Add(modelRef);
-                }
+                    { selectedPath, results },
+                };
+                AppendModelImporterReferences(materialTargets);
             }
 
             return results;
         }
 
         /// <summary>
-        /// Finds model assets (FBX, etc.) that use the given material through
-        /// the ModelImporter's name-based material resolution — references that
-        /// are invisible to a GUID text search because no GUID is stored on disk.
+        /// Finds references to multiple asset GUIDs in a single disk scan pass, including
+        /// ModelImporter material references for any target that resolves to a Material.
         /// </summary>
-        private static List<Object> FindModelImporterReferences(Material targetMaterial)
+        public static List<SearchResults> FindReferencesToAssetGuids(IReadOnlyList<string> assetGuids)
         {
-            var results = new List<Object>();
+            var allResults = new List<SearchResults>();
+            if (assetGuids == null || assetGuids.Count == 0)
+                return allResults;
+
+            var validGuids = new List<string>(assetGuids.Count);
+            for (int i = 0; i < assetGuids.Count; i++)
+            {
+                string guid = assetGuids[i];
+                if (!string.IsNullOrWhiteSpace(guid) && guid.Length >= 3)
+                    validGuids.Add(guid);
+            }
+
+            if (validGuids.Count == 0)
+                return allResults;
+
+            var stopwatch = Stopwatch.StartNew();
+            string[] searchRoots = ReferenceFileScanner.GetSearchRoots(out string normalizedProjectDir);
+
+            List<string>[] matchedBatches = RunParallelFileScan(
+                searchRoots,
+                validGuids.ToArray(),
+                out bool canceled);
+
+            if (canceled)
+            {
+                Debug.Log("Reference search canceled by user.");
+                return allResults;
+            }
+
+            var materialTargets = new Dictionary<string, SearchResults>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < validGuids.Count; i++)
+            {
+                string guid = validGuids[i];
+                SearchResults res = BuildSearchResults(guid, matchedBatches[i], normalizedProjectDir);
+                allResults.Add(res);
+
+                if (res.TargetObject is Material)
+                {
+                    string matPath = AssetDatabase.GUIDToAssetPath(guid);
+                    if (!string.IsNullOrEmpty(matPath))
+                        materialTargets[matPath] = res;
+                }
+            }
+
+            if (materialTargets.Count > 0)
+                AppendModelImporterReferences(materialTargets);
+
+            stopwatch.Stop();
+            Debug.Log($"Batch search for {validGuids.Count} assets completed in <b>{stopwatch.Elapsed.TotalSeconds:F3}</b> seconds.");
+            return allResults;
+        }
+
+        /// <summary>
+        /// Finds model assets (FBX, etc.) that reference any of the target materials through
+        /// Unity's ModelImporter dependency graph without loading model GameObjects/Meshes into memory.
+        /// </summary>
+        private static void AppendModelImporterReferences(Dictionary<string, SearchResults> materialResultsByPath)
+        {
+            if (materialResultsByPath == null || materialResultsByPath.Count == 0)
+                return;
 
             string[] modelGuids = AssetDatabase.FindAssets("t:Model");
+            if (modelGuids.Length == 0)
+                return;
 
-            for (int i = 0; i < modelGuids.Length; i++)
+            var seenPerResult = new Dictionary<SearchResults, HashSet<Object>>();
+            foreach (SearchResults res in materialResultsByPath.Values)
+                seenPerResult[res] = new HashSet<Object>(res.Assets);
+
+            var uiTimer = Stopwatch.StartNew();
+            long lastUiUpdateMs = -ProgressBarIntervalMs;
+
+            try
             {
-                if (!_suppressProgressBar && EditorUtility.DisplayCancelableProgressBar(
-                    "Quick Reference Finder",
-                    $"Checking model importers\u2026 ({i}/{modelGuids.Length})",
-                    (float)i / modelGuids.Length))
+                for (int i = 0; i < modelGuids.Length; i++)
                 {
-                    break;
-                }
-
-                string modelPath = AssetDatabase.GUIDToAssetPath(modelGuids[i]);
-
-                GameObject modelRoot = AssetDatabase.LoadAssetAtPath<GameObject>(modelPath);
-                if (modelRoot == null)
-                    continue;
-
-                Renderer[] renderers = modelRoot.GetComponentsInChildren<Renderer>(true);
-                foreach (Renderer renderer in renderers)
-                {
-                    foreach (Material mat in renderer.sharedMaterials)
+                    if (!_suppressProgressBar)
                     {
-                        if (mat == targetMaterial)
+                        long elapsedMs = uiTimer.ElapsedMilliseconds;
+                        if (elapsedMs - lastUiUpdateMs >= ProgressBarIntervalMs)
                         {
-                            Object modelAsset = AssetDatabase.LoadMainAssetAtPath(modelPath);
-                            if (modelAsset != null && !results.Contains(modelAsset))
-                                results.Add(modelAsset);
-                            goto nextModel;
+                            lastUiUpdateMs = elapsedMs;
+                            if (EditorUtility.DisplayCancelableProgressBar(
+                                "Quick Reference Finder",
+                                $"Checking model importers\u2026 ({i}/{modelGuids.Length})",
+                                (float)i / modelGuids.Length))
+                            {
+                                break;
+                            }
                         }
                     }
-                }
-                nextModel:;
-            }
-            if (!_suppressProgressBar)
-                EditorUtility.ClearProgressBar();
 
-            return results;
+                    string modelPath = AssetDatabase.GUIDToAssetPath(modelGuids[i]);
+                    if (string.IsNullOrEmpty(modelPath))
+                        continue;
+
+                    // GetDependencies queries Unity's ArtifactDB directly without loading meshes or prefabs.
+                    string[] deps = AssetDatabase.GetDependencies(modelPath, false);
+                    Object loadedModel = null;
+
+                    for (int d = 0; d < deps.Length; d++)
+                    {
+                        if (!materialResultsByPath.TryGetValue(deps[d], out SearchResults targetResult))
+                            continue;
+
+                        if (loadedModel == null)
+                            loadedModel = AssetDatabase.LoadMainAssetAtPath(modelPath);
+
+                        if (loadedModel != null && seenPerResult[targetResult].Add(loadedModel))
+                            targetResult.Assets.Add(loadedModel);
+                    }
+                }
+            }
+            finally
+            {
+                if (!_suppressProgressBar)
+                    EditorUtility.ClearProgressBar();
+            }
         }
 
         /// <summary>
@@ -338,7 +414,7 @@ namespace Bears
         
         private static void InitStyles()
         {
-            // if (leftButtonStyle == null)
+            if (leftButtonStyle == null)
             {
                 leftButtonStyle = new GUIStyle(EditorStyles.miniButton)
                 {
@@ -603,13 +679,13 @@ namespace Bears
 
                 if (nonAssetResults.Count > 0)
                 {
+                    string projectRoot = Application.dataPath.Substring(0, Application.dataPath.Length - "Assets".Length);
                     EditorGUILayout.LabelField($"Found {nonAssetResults.Count} non-asset references:");
                     foreach (var resultPath in nonAssetResults)
                     {
                         using (var scope = new EditorGUILayout.HorizontalScope())
                         {
-                            string p = resultPath;
-                            p = p.Replace(Application.dataPath.Substring(0, Application.dataPath.Length - "Assets".Length), ""); // make path relative to project
+                            string p = resultPath.Replace(projectRoot, ""); // make path relative to project
                             var shortenedPath = "..." + p.Substring(0, Math.Min(80, p.Length)) + "...";
                             GUILayout.Label(new GUIContent(shortenedPath, resultPath));
                             if (GUILayout.Button("Browse", GUILayout.Width(100)))
@@ -656,42 +732,15 @@ namespace Bears
         private void FindReferencesToSelectedObject()
         {
             Object activeObject = Selection.activeObject;
-            
             searchTargetObject = activeObject;
-            
-            string selectedPath = AssetDatabase.GetAssetPath(activeObject);
-            string selectedGuid = AssetDatabase.AssetPathToGUID(selectedPath);
-            AddAndDisplayResults(FindReferencesToString(selectedGuid));
-        }     
-        
+            AddAndDisplayResults(FindReferencesToAsset(activeObject));
+        }
+
         private void FindReferencesToAllSelectedObjects()
         {
-            string[] assetGUIDs = Selection.assetGUIDs;
-
-            _suppressProgressBar = true;
-            try
-            {
-                for (int i = 0; i < assetGUIDs.Length; i++)
-                {
-                    string guid = assetGUIDs[i];
-                    string assetPath = AssetDatabase.GUIDToAssetPath(guid);
-
-                    bool canceled = EditorUtility.DisplayCancelableProgressBar(
-                        "Quick Reference Finder",
-                        $"Searching {i + 1}/{assetGUIDs.Length}: {assetPath}",
-                        (float)i / assetGUIDs.Length);
-
-                    if (canceled)
-                        break;
-
-                    AddAndDisplayResults(FindReferencesToString(guid));
-                }
-            }
-            finally
-            {
-                _suppressProgressBar = false;
-                EditorUtility.ClearProgressBar();
-            }
+            List<SearchResults> batch = FindReferencesToAssetGuids(Selection.assetGUIDs);
+            for (int i = 0; i < batch.Count; i++)
+                AddAndDisplayResults(batch[i]);
         }
     }
 }
