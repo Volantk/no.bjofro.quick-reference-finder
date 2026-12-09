@@ -1,5 +1,17 @@
 # QuickReferenceFinder — Changelog & Notes
 
+## v0.4.0
+
+### Granular in-scene and in-asset reference results (`f53ba97`, `fe20361`)
+- Added `Editor/ReferenceDetailParser.cs`: on-demand single-pass YAML/text parser that extracts exact GameObject hierarchy paths, C# script names (`m_Script` resolved via GUID), component types, serialized property names (including array indices like `m_Materials[0]` and Material texture slots like `_MainTex`), `PrefabInstance` hierarchy paths (collapsing boilerplate modification target hits), nested `PrefabOverride` child paths/components, `.meta` sections, and `ModelImporter` name-based material matches.
+- Added direct click navigation via `GlobalObjectId`:
+  - Loaded scenes: selects and pings the exact GameObject, component, or `PrefabInstance` in the Hierarchy.
+  - Unloaded scenes: displays an unobtrusive notice and pings the `SceneAsset` without altering open scenes.
+  - Prefabs: opens Prefab Stage and selects the exact matching child GameObject.
+  - Sub-assets (`.asset`, `.mat`, `.controller`, `.playable`) and text/shader files: selects the exact sub-asset or opens the file at the matching line number.
+- Added per-result foldouts, cached match counts, hover-highlighted clickable rows, `Expand All / Collapse All`, and public `SearchResults.GetDetails(Object)` / `QuickReferenceFinder.GetReferenceDetails(Object, string)` APIs.
+- Parsing runs lazily on expand so search latency stays < 1 ms and `Library/QuickReferenceFinder.idx` stays compact (~3.3 MB).
+
 ## v0.3.0
 
 ### 1. Pure-C# parallel BMH scanner (`adf38b7`)
