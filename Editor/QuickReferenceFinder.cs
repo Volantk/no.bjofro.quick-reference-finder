@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -29,7 +30,54 @@ namespace Bears
             [NonSerialized] private Dictionary<string, List<ReferenceMatchDetail>> _detailsByPath;
             [NonSerialized] private Dictionary<string, List<ReferenceDetailTreeNode>> _treesByPath;
             [NonSerialized] private Dictionary<string, List<VisibleDetailRow>> _visibleRowsByPath;
+            [NonSerialized] private Dictionary<string, int> _orphanedCountsByPath;
             [NonSerialized] private HashSet<string> _expandedPaths;
+            [NonSerialized] internal bool IsEnriching;
+
+            internal int EnrichedCount => _detailsByPath?.Count ?? 0;
+
+            /// <summary>
+            /// Stores details produced asynchronously by Pass 2 enrichment, avoiding re-parsing on expand.
+            /// </summary>
+            internal void SetPreparsedDetails(string assetPath, List<ReferenceMatchDetail> details)
+            {
+                if (string.IsNullOrEmpty(assetPath) || details == null)
+                    return;
+
+                if (_detailsByPath == null)
+                    _detailsByPath = new Dictionary<string, List<ReferenceMatchDetail>>(StringComparer.OrdinalIgnoreCase);
+
+                _detailsByPath[assetPath] = details;
+                RecordOrphanedCount(assetPath, details);
+
+                // Invalidate derived tree/flat caches if they existed
+                _treesByPath?.Remove(assetPath);
+                _visibleRowsByPath?.Remove(assetPath);
+            }
+
+            private void RecordOrphanedCount(string assetPath, List<ReferenceMatchDetail> details)
+            {
+                int orphaned = 0;
+                for (int i = 0; i < details.Count; i++)
+                {
+                    if (details[i].Kind == ReferenceDetailKind.OrphanedPrefabOverride)
+                        orphaned++;
+                }
+
+                if (_orphanedCountsByPath == null)
+                    _orphanedCountsByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                _orphanedCountsByPath[assetPath] = orphaned;
+            }
+
+            internal int GetOrphanedCount(string assetPath)
+            {
+                if (_orphanedCountsByPath != null && !string.IsNullOrEmpty(assetPath)
+                    && _orphanedCountsByPath.TryGetValue(assetPath, out int count))
+                {
+                    return count;
+                }
+                return 0;
+            }
 
             /// <summary>
             /// Lazily parses and caches granular reference details for the specified asset within this search.
@@ -54,6 +102,7 @@ namespace Bears
                 {
                     details = ReferenceDetailParser.ParseAssetDetails(assetPath, SearchText);
                     _detailsByPath[assetPath] = details;
+                    RecordOrphanedCount(assetPath, details);
                 }
 
                 return details;
@@ -651,6 +700,17 @@ namespace Bears
         // [SerializeField] private List<Object> results;
         // [SerializeField] private List<string> nonAssetResults;
 
+        private sealed class DeepEnrichmentJob
+        {
+            public SearchResults Results;
+            public CancellationTokenSource Cts;
+            public ConcurrentQueue<ReferenceDetailParser.RawParsedFileData> CompletedQueue;
+            public volatile bool WorkerDone;
+        }
+
+        private const double EnrichmentMainThreadBudgetMs = 4.0;
+        private DeepEnrichmentJob _enrichmentJob;
+
         private Vector2 _scroll;
         private Vector2 _leftPanelScroll;
         private float _scrollViewportHeight = 600f;
@@ -659,13 +719,16 @@ namespace Bears
 
         private static readonly GUIContent _tempContent = new GUIContent();
         private static readonly GUIContent _tooltipContent = new GUIContent();
-        
+
         static GUIStyle leftButtonStyle;
         static GUIStyle detailRowButtonStyle;
         static GUIStyle detailAncestorLabelStyle;
         static GUIStyle detailMetaLabelStyle;
+        static GUIStyle detailOrphanedMetaLabelStyle;
         static GUIStyle detailSubMatchLabelStyle;
+        static GUIStyle detailOrphanedSubMatchStyle;
         static GUIStyle countBadgeStyle;
+        static GUIStyle orphanedBadgeStyle;
         static Texture _gameObjectIcon;
         static Texture _prefabIcon;
         static Texture _searchIcon;
@@ -723,6 +786,15 @@ namespace Bears
                 detailMetaLabelStyle.normal.textColor = muted;
             }
 
+            if (detailOrphanedMetaLabelStyle == null)
+            {
+                detailOrphanedMetaLabelStyle = new GUIStyle(detailMetaLabelStyle);
+                Color warn = EditorGUIUtility.isProSkin
+                    ? new Color(0.95f, 0.68f, 0.32f, 1f)
+                    : new Color(0.72f, 0.42f, 0.05f, 1f);
+                detailOrphanedMetaLabelStyle.normal.textColor = warn;
+            }
+
             if (detailSubMatchLabelStyle == null)
             {
                 detailSubMatchLabelStyle = new GUIStyle(detailMetaLabelStyle)
@@ -733,6 +805,12 @@ namespace Bears
                 };
             }
 
+            if (detailOrphanedSubMatchStyle == null)
+            {
+                detailOrphanedSubMatchStyle = new GUIStyle(detailSubMatchLabelStyle);
+                detailOrphanedSubMatchStyle.normal.textColor = detailOrphanedMetaLabelStyle.normal.textColor;
+            }
+
             if (countBadgeStyle == null)
             {
                 countBadgeStyle = new GUIStyle(EditorStyles.centeredGreyMiniLabel)
@@ -740,6 +818,12 @@ namespace Bears
                     alignment = TextAnchor.MiddleRight,
                     fontSize = 10,
                 };
+            }
+
+            if (orphanedBadgeStyle == null)
+            {
+                orphanedBadgeStyle = new GUIStyle(countBadgeStyle);
+                orphanedBadgeStyle.normal.textColor = detailOrphanedMetaLabelStyle.normal.textColor;
             }
 
             if (_gameObjectIcon == null)
@@ -767,6 +851,7 @@ namespace Bears
         {
             Selection.selectionChanged -= Repaint;
             Selection.selectionChanged -= SetTargetOnSelectionChanged;
+            CancelEnrichmentJob();
         }
 
         private void SetTargetOnSelectionChanged()
@@ -930,7 +1015,11 @@ namespace Bears
                             
                                 if (GUILayout.Toggle(allSearchResults.Count > 1 && _displayedResults == res, guiContent, leftButtonStyle, GUILayout.Width(leftPanelWidth - 50)))
                                 {
-                                    _displayedResults = res;
+                                    if (_displayedResults != res)
+                                    {
+                                        _displayedResults = res;
+                                        StartDeepEnrichment(res);
+                                    }
                                 }
 
                                 GUILayout.Label(refCount.ToString(), EditorStyles.miniLabel, GUILayout.Width(20));
@@ -963,6 +1052,7 @@ namespace Bears
                     GUI.contentColor = new Color(0.75f, 0.75f, 0.75f, 1f);
                     if (GUILayout.Button("Clear All Searches", EditorStyles.miniButton, GUILayout.Width(leftPanelWidth - 5)))
                     {
+                        CancelEnrichmentJob();
                         allSearchResults.Clear();
                         _displayedResults = null;
                     }
@@ -993,7 +1083,176 @@ namespace Bears
         {
             allSearchResults.Add(results);
             _displayedResults = results;
+            StartDeepEnrichment(results);
             Repaint();
+        }
+
+        /// <summary>
+        /// Launches Pass 2 async deep enrichment for a SearchResults instance: parses matched files off the main
+        /// thread and streams granular hierarchy details + orphaned override detection back into the UI.
+        /// </summary>
+        private void StartDeepEnrichment(SearchResults results)
+        {
+            CancelEnrichmentJob();
+
+            if (results == null || results.Assets == null || results.Assets.Count == 0 || string.IsNullOrEmpty(results.SearchText))
+                return;
+
+            // Collect assets that have not yet been enriched on the main thread (reads AssetDatabase safely here).
+            var workItems = new List<(string assetPath, string ownGuid)>(results.Assets.Count);
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < results.Assets.Count; i++)
+            {
+                Object obj = results.Assets[i];
+                if (obj == null)
+                    continue;
+
+                string path = AssetDatabase.GetAssetPath(obj);
+                if (string.IsNullOrEmpty(path) || !seenPaths.Add(path))
+                    continue;
+
+                if (results.TryGetCachedDetails(path, out _))
+                    continue;
+
+                workItems.Add((path, AssetDatabase.AssetPathToGUID(path)));
+            }
+
+            if (workItems.Count == 0)
+                return;
+
+            ReferenceFileScanner.GetSearchRoots(out string projectDir);
+            string searchText = results.SearchText;
+
+            var job = new DeepEnrichmentJob
+            {
+                Results = results,
+                Cts = new CancellationTokenSource(),
+                CompletedQueue = new ConcurrentQueue<ReferenceDetailParser.RawParsedFileData>(),
+                WorkerDone = false,
+            };
+
+            _enrichmentJob = job;
+            results.IsEnriching = true;
+
+            EditorApplication.update -= PumpDeepEnrichment;
+            EditorApplication.update += PumpDeepEnrichment;
+
+            CancellationToken ct = job.Cts.Token;
+            Task.Run(() =>
+            {
+                try
+                {
+                    int parallelism = Math.Min(4, Math.Max(1, Environment.ProcessorCount / 2));
+                    if (workItems.Count <= 2 || parallelism == 1)
+                    {
+                        for (int i = 0; i < workItems.Count; i++)
+                        {
+                            if (ct.IsCancellationRequested)
+                                break;
+                            var item = workItems[i];
+                            var raw = ReferenceDetailParser.ParseFileRawOnWorker(projectDir, item.assetPath, item.ownGuid, searchText);
+                            job.CompletedQueue.Enqueue(raw);
+                        }
+                    }
+                    else
+                    {
+                        var options = new ParallelOptions
+                        {
+                            CancellationToken = ct,
+                            MaxDegreeOfParallelism = parallelism,
+                        };
+                        Parallel.ForEach(workItems, options, item =>
+                        {
+                            if (ct.IsCancellationRequested)
+                                return;
+                            var raw = ReferenceDetailParser.ParseFileRawOnWorker(projectDir, item.assetPath, item.ownGuid, searchText);
+                            job.CompletedQueue.Enqueue(raw);
+                        });
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Clean cancellation when a new search starts or window closes
+                }
+                finally
+                {
+                    job.WorkerDone = true;
+                }
+            });
+        }
+
+        /// <summary>
+        /// Main-thread time-budgeted drain for Pass 2 enrichment: finalizes Unity API lookups (script names,
+        /// GlobalObjectId nested override targets, orphaned override checks) without hitching the Editor.
+        /// </summary>
+        private void PumpDeepEnrichment()
+        {
+            DeepEnrichmentJob job = _enrichmentJob;
+            if (job == null)
+            {
+                EditorApplication.update -= PumpDeepEnrichment;
+                return;
+            }
+
+            var frameBudget = Stopwatch.StartNew();
+            bool anyFinalized = false;
+
+            while (job.CompletedQueue.TryDequeue(out ReferenceDetailParser.RawParsedFileData raw))
+            {
+                if (job.Cts.IsCancellationRequested)
+                    break;
+
+                if (raw != null && !string.IsNullOrEmpty(raw.AssetPath))
+                {
+                    // Skip if user already manually expanded & synchronously parsed this asset
+                    if (!job.Results.TryGetCachedDetails(raw.AssetPath, out _))
+                    {
+                        List<ReferenceMatchDetail> details = ReferenceDetailParser.FinalizeRawDataOnMainThread(raw);
+                        job.Results.SetPreparsedDetails(raw.AssetPath, details);
+                    }
+                    anyFinalized = true;
+                }
+
+                if (frameBudget.Elapsed.TotalMilliseconds >= EnrichmentMainThreadBudgetMs)
+                    break;
+            }
+
+            if (job.WorkerDone && job.CompletedQueue.IsEmpty)
+            {
+                job.Results.IsEnriching = false;
+                job.Cts.Dispose();
+                _enrichmentJob = null;
+                EditorApplication.update -= PumpDeepEnrichment;
+                Repaint();
+                return;
+            }
+
+            if (anyFinalized)
+                Repaint();
+        }
+
+        private void CancelEnrichmentJob()
+        {
+            EditorApplication.update -= PumpDeepEnrichment;
+            DeepEnrichmentJob job = _enrichmentJob;
+            _enrichmentJob = null;
+
+            if (job == null)
+                return;
+
+            if (job.Results != null)
+                job.Results.IsEnriching = false;
+
+            try
+            {
+                job.Cts.Cancel();
+                job.Cts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed
+            }
         }
 
         private void DrawResultsWithScrollAndButtons(SearchResults results, float width)
@@ -1039,7 +1298,12 @@ namespace Bears
                 if (assets.Count > 0)
                 {
                     EditorGUILayout.BeginHorizontal();
-                    EditorGUILayout.LabelField($"Found {assets.Count} references", GUILayout.Width(140));
+                    EditorGUILayout.LabelField($"Found {assets.Count} references", GUILayout.Width(135));
+
+                    if (results.IsEnriching)
+                    {
+                        GUILayout.Label($"Analyzing {results.EnrichedCount}/{assets.Count}\u2026", EditorStyles.centeredGreyMiniLabel);
+                    }
 
                     GUILayout.FlexibleSpace();
 
@@ -1185,8 +1449,35 @@ namespace Bears
 
                 if (results.TryGetCachedDetails(assetPath, out List<ReferenceMatchDetail> cached) && cached != null)
                 {
+                    int orphanedCount = results.GetOrphanedCount(assetPath);
+                    if (orphanedCount > 0 && orphanedCount == cached.Count)
+                    {
+                        string tip = $"{orphanedCount} orphaned Prefab override(s) only \u2014 target object no longer exists in the source prefab/model.\nOpen the prefab and clear Unused Overrides (or re-save) to remove.";
+                        GUILayout.Label(
+                            new GUIContent($"{orphanedCount} orphaned", tip),
+                            orphanedBadgeStyle,
+                            GUILayout.Width(64f));
+                    }
+                    else if (orphanedCount > 0)
+                    {
+                        string tip = $"{cached.Count} granular reference(s) ({orphanedCount} orphaned Prefab override)";
+                        GUILayout.Label(
+                            new GUIContent($"{cached.Count}*", tip),
+                            orphanedBadgeStyle,
+                            GUILayout.Width(32f));
+                    }
+                    else
+                    {
+                        GUILayout.Label(
+                            new GUIContent(cached.Count.ToString(), $"{cached.Count} granular reference(s) inside this asset"),
+                            countBadgeStyle,
+                            GUILayout.Width(28f));
+                    }
+                }
+                else if (results.IsEnriching)
+                {
                     GUILayout.Label(
-                        new GUIContent(cached.Count.ToString(), $"{cached.Count} granular reference(s) inside this asset"),
+                        new GUIContent("\u2026", "Analyzing granular references in background\u2026"),
                         countBadgeStyle,
                         GUILayout.Width(28f));
                 }
@@ -1425,7 +1716,9 @@ namespace Bears
                 // Icon for matching tree GameObject/Prefab rows
                 if (row.IsTreeRow && !row.IsSubMatch && row.Detail != null)
                 {
-                    Texture icon = (row.Detail.Kind == ReferenceDetailKind.PrefabInstance || row.Detail.Kind == ReferenceDetailKind.PrefabOverride)
+                    Texture icon = (row.Detail.Kind == ReferenceDetailKind.PrefabInstance
+                        || row.Detail.Kind == ReferenceDetailKind.PrefabOverride
+                        || row.Detail.Kind == ReferenceDetailKind.OrphanedPrefabOverride)
                         ? (_prefabIcon ?? _gameObjectIcon)
                         : _gameObjectIcon;
 
@@ -1437,6 +1730,7 @@ namespace Bears
                 }
 
                 // Right-side metadata label (measured once and cached on the row)
+                bool isOrphaned = row.Detail != null && row.Detail.Kind == ReferenceDetailKind.OrphanedPrefabOverride;
                 float availableWidth = Mathf.Max(40f, rowRect.xMax - cursorX);
                 float rightWidth = 0f;
                 if (!string.IsNullOrEmpty(row.RightLabel))
@@ -1454,7 +1748,7 @@ namespace Bears
 
                 Rect labelRect = new Rect(cursorX, rowY, Mathf.Max(30f, availableWidth - rightWidth), TreeRowHeight);
                 GUIStyle leftStyle = row.IsSubMatch
-                    ? detailSubMatchLabelStyle
+                    ? (isOrphaned ? detailOrphanedSubMatchStyle : detailSubMatchLabelStyle)
                     : (row.Detail != null ? detailRowButtonStyle : detailAncestorLabelStyle);
 
                 _tempContent.text = row.LeftLabel;
@@ -1465,7 +1759,7 @@ namespace Bears
                 {
                     Rect rightRect = new Rect(rowRect.xMax - rightWidth, rowY, rightWidth, TreeRowHeight);
                     _tempContent.text = row.RightLabel;
-                    GUI.Label(rightRect, _tempContent, detailMetaLabelStyle);
+                    GUI.Label(rightRect, _tempContent, isOrphaned ? detailOrphanedMetaLabelStyle : detailMetaLabelStyle);
                 }
 
                 // Populate native Unity tooltip for the single hovered row only
@@ -1482,6 +1776,11 @@ namespace Bears
 
         private static string BuildDetailTooltip(ReferenceMatchDetail detail, bool isClosedScene)
         {
+            if (detail.Kind == ReferenceDetailKind.OrphanedPrefabOverride)
+            {
+                return $"{detail.DisplayPath}\n{detail.GetDetailLabel()}\nLine {detail.LineNumber} \u2014 Target object no longer exists in source prefab/model.\nOpen the prefab and clear Unused Overrides (or re-save) to remove this stale reference.";
+            }
+
             string actionHint = isClosedScene
                 ? "Click to ping Scene asset \u00B7 Double-click to open scene & select"
                 : detail.AssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
