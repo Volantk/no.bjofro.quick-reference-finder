@@ -18,6 +18,7 @@ namespace Bears
         ComponentProperty,
         PrefabInstance,
         PrefabOverride,
+        OrphanedPrefabOverride,
         SubAsset,
         MetaReference,
         ModelImporterMaterial,
@@ -50,6 +51,9 @@ namespace Bears
                     return string.IsNullOrEmpty(ComponentOrType) ? "Script" : $"{ComponentOrType} (Script)";
                 case ReferenceDetailKind.PrefabInstance:
                     return "Prefab Instance";
+                case ReferenceDetailKind.OrphanedPrefabOverride:
+                    string orphanPrefix = string.IsNullOrEmpty(ComponentOrType) ? "Orphaned Override" : ComponentOrType;
+                    return string.IsNullOrEmpty(PropertyName) ? orphanPrefix : $"{orphanPrefix} \u00B7 {PropertyName}";
                 case ReferenceDetailKind.ModelImporterMaterial:
                     return "ModelImporter (name-based material)";
                 case ReferenceDetailKind.MetaReference:
@@ -284,7 +288,7 @@ namespace Bears
             }
         }
 
-        private sealed class RawYamlHit
+        internal sealed class RawYamlHit
         {
             public int ClassId;
             public string TypeName;
@@ -303,14 +307,14 @@ namespace Bears
             public bool IsPrefabTargetBoilerplate;
         }
 
-        private sealed class TransformInfo
+        internal sealed class TransformInfo
         {
             public long GameObjectId;
             public long FatherTransformId;
             public long PrefabInstanceId;
         }
 
-        private sealed class PrefabInstanceInfo
+        internal sealed class PrefabInstanceInfo
         {
             public long TransformParentId;
             public string SourcePrefabGuid;
@@ -324,55 +328,175 @@ namespace Bears
             public int ArrayIndex;
         }
 
+        private enum OverrideTargetStatus
+        {
+            Resolved,
+            OrphanedTarget,
+            MissingSourceAsset,
+        }
+
         /// <summary>
-        /// Parses granular references to searchText within the specified Unity asset path.
-        /// Runs on demand when expanding a search result so searches remain instant.
+        /// Thread-safe intermediate result produced on a background worker (pure file I/O + YAML parsing,
+        /// zero Unity API calls), then finalized into ReferenceMatchDetail entries on the main thread.
+        /// </summary>
+        internal sealed class RawParsedFileData
+        {
+            public string AssetPath;
+            public bool IsHierarchyAsset;
+            public Dictionary<long, string> GameObjectNames;
+            public Dictionary<long, long> StrippedGoToPrefab;
+            public Dictionary<long, TransformInfo> Transforms;
+            public Dictionary<long, long> GoToTransform;
+            public Dictionary<long, PrefabInstanceInfo> PrefabInstances;
+            public List<RawYamlHit> RawYamlHits;
+            public List<ReferenceMatchDetail> PrebuiltDetails;
+        }
+
+        /// <summary>
+        /// Parses granular references to searchText within the specified Unity asset path synchronously.
         /// </summary>
         internal static List<ReferenceMatchDetail> ParseAssetDetails(string assetPath, string searchText)
         {
-            var details = new List<ReferenceMatchDetail>();
             if (string.IsNullOrEmpty(assetPath) || string.IsNullOrEmpty(searchText))
-                return details;
+                return new List<ReferenceMatchDetail>();
 
             ReferenceFileScanner.GetSearchRoots(out string projectDir);
+            string ownGuid = AssetDatabase.AssetPathToGUID(assetPath);
+            RawParsedFileData raw = ParseFileRawOnWorker(projectDir, assetPath, ownGuid, searchText);
+            return FinalizeRawDataOnMainThread(raw);
+        }
+
+        /// <summary>
+        /// Pure-C# background worker pass: reads and parses the YAML/text/.meta file without calling any Unity APIs.
+        /// </summary>
+        internal static RawParsedFileData ParseFileRawOnWorker(
+            string projectDir,
+            string assetPath,
+            string ownAssetGuid,
+            string searchText)
+        {
+            var data = new RawParsedFileData
+            {
+                AssetPath = assetPath,
+                IsHierarchyAsset = assetPath.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)
+                    || assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase),
+            };
+
+            if (string.IsNullOrEmpty(assetPath) || string.IsNullOrEmpty(searchText))
+                return data;
+
             string fullPath = Path.Combine(projectDir, assetPath);
 
             if (ReferenceFileScanner.IsSearchableExtension(assetPath) && File.Exists(fullPath))
             {
                 if (IsYamlFile(fullPath))
-                    ParseYamlFile(fullPath, assetPath, searchText, false, details);
+                {
+                    ParseYamlFileRaw(fullPath, data, searchText);
+                }
                 else
-                    ParseTextFile(fullPath, assetPath, searchText, false, details);
+                {
+                    data.PrebuiltDetails = new List<ReferenceMatchDetail>();
+                    ParseTextFile(fullPath, assetPath, searchText, false, data.PrebuiltDetails);
+                }
             }
+
+            bool hasYamlHits = data.RawYamlHits != null && data.RawYamlHits.Count > 0;
+            bool hasPrebuilt = data.PrebuiltDetails != null && data.PrebuiltDetails.Count > 0;
 
             // If no matches were found in the asset body (or for importers like .fbx/.cs/.shader),
             // also check the companion .meta file (skipping the asset's own self-identity guid).
-            if (details.Count == 0)
+            if (!hasYamlHits && !hasPrebuilt)
             {
                 string metaPath = fullPath + ".meta";
                 if (File.Exists(metaPath))
                 {
-                    string ownGuid = AssetDatabase.AssetPathToGUID(assetPath);
-                    bool skipOwnGuidLine = string.Equals(ownGuid, searchText, StringComparison.OrdinalIgnoreCase);
-                    ParseMetaFile(metaPath, assetPath, searchText, skipOwnGuidLine, details);
+                    bool skipOwnGuidLine = string.Equals(ownAssetGuid, searchText, StringComparison.OrdinalIgnoreCase);
+                    data.PrebuiltDetails = new List<ReferenceMatchDetail>();
+                    ParseMetaFile(metaPath, assetPath, searchText, skipOwnGuidLine, data.PrebuiltDetails);
+                    hasPrebuilt = data.PrebuiltDetails.Count > 0;
                 }
             }
 
             // If still empty and the asset is a model referencing a material via ModelImporter name-search,
             // surface that clearly rather than showing an empty foldout.
-            if (details.Count == 0 && IsModelAsset(assetPath))
+            if (!hasYamlHits && !hasPrebuilt && IsModelAsset(assetPath))
             {
-                details.Add(new ReferenceMatchDetail
+                data.PrebuiltDetails = new List<ReferenceMatchDetail>
                 {
-                    AssetPath = assetPath,
-                    DisplayPath = Path.GetFileNameWithoutExtension(assetPath),
-                    ComponentOrType = "ModelImporter",
-                    PropertyName = "Name-based material resolution",
-                    Kind = ReferenceDetailKind.ModelImporterMaterial,
-                });
+                    new ReferenceMatchDetail
+                    {
+                        AssetPath = assetPath,
+                        DisplayPath = Path.GetFileNameWithoutExtension(assetPath),
+                        ComponentOrType = "ModelImporter",
+                        PropertyName = "Name-based material resolution",
+                        Kind = ReferenceDetailKind.ModelImporterMaterial,
+                    },
+                };
             }
 
-            return details;
+            return data;
+        }
+
+        /// <summary>
+        /// Main-thread finalization pass: resolves script/prefab names via AssetDatabase and nested
+        /// PrefabOverride targets (including Orphaned Override detection) via GlobalObjectId.
+        /// </summary>
+        internal static List<ReferenceMatchDetail> FinalizeRawDataOnMainThread(RawParsedFileData data)
+        {
+            if (data == null)
+                return new List<ReferenceMatchDetail>();
+
+            if (data.PrebuiltDetails != null && data.PrebuiltDetails.Count > 0)
+                return data.PrebuiltDetails;
+
+            var output = new List<ReferenceMatchDetail>();
+            List<RawYamlHit> rawHits = data.RawYamlHits;
+            if (rawHits == null || rawHits.Count == 0)
+                return output;
+
+            // Collapse boilerplate PrefabInstance modification target lines:
+            // When searching for a Prefab GUID, each PrefabInstance has 1 m_SourcePrefab hit plus 5-30
+            // "- target: {guid: <PREFAB>}" lines. Keep only the clean PrefabInstance entry unless it's a real override.
+            var prefabInstancesWithSourceHit = new HashSet<long>();
+            var prefabInstancesEmittedFallback = new HashSet<long>();
+            for (int i = 0; i < rawHits.Count; i++)
+            {
+                if (rawHits[i].IsPrefabSourceHit)
+                    prefabInstancesWithSourceHit.Add(rawHits[i].DocFileId);
+            }
+
+            var scriptNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var prefabNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < rawHits.Count && output.Count < MaxDetailsPerFile; i++)
+            {
+                RawYamlHit hit = rawHits[i];
+
+                if (hit.IsPrefabTargetBoilerplate)
+                {
+                    if (prefabInstancesWithSourceHit.Contains(hit.DocFileId))
+                        continue;
+                    if (!prefabInstancesEmittedFallback.Add(hit.DocFileId))
+                        continue;
+                    hit.IsPrefabSourceHit = true;
+                }
+
+                ReferenceMatchDetail detail = BuildYamlDetail(
+                    hit,
+                    data.AssetPath,
+                    data.IsHierarchyAsset,
+                    data.GameObjectNames,
+                    data.StrippedGoToPrefab,
+                    data.Transforms,
+                    data.GoToTransform,
+                    data.PrefabInstances,
+                    scriptNameCache,
+                    prefabNameCache);
+
+                output.Add(detail);
+            }
+
+            return output;
         }
 
         /// <summary>
@@ -662,18 +786,15 @@ namespace Bears
         }
 
         /// <summary>
-        /// Single-pass streaming YAML parser that collects GameObject/Transform/PrefabInstance hierarchy maps
-        /// alongside every line matching searchText, then resolves hierarchy paths and script class names.
+        /// Pure-C# single-pass streaming YAML parser that collects GameObject/Transform/PrefabInstance hierarchy maps
+        /// alongside every line matching searchText. Safe to run on background threads.
         /// </summary>
-        private static void ParseYamlFile(
+        private static void ParseYamlFileRaw(
             string fullPath,
-            string assetPath,
-            string searchText,
-            bool isMeta,
-            List<ReferenceMatchDetail> output)
+            RawParsedFileData data,
+            string searchText)
         {
-            bool isHierarchyAsset = assetPath.EndsWith(".unity", StringComparison.OrdinalIgnoreCase)
-                || assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
+            bool isHierarchyAsset = data.IsHierarchyAsset;
 
             var gameObjectNames = isHierarchyAsset ? new Dictionary<long, string>(512) : null;
             var strippedGoToPrefab = isHierarchyAsset ? new Dictionary<long, long>(128) : null;
@@ -965,53 +1086,17 @@ namespace Bears
                     FinalizeCurrentDocument();
                 }
             }
-            catch (Exception e)
+            catch (Exception)
             {
-                Debug.LogWarning($"QuickReferenceFinder: Could not parse details for {assetPath} ({e.Message})");
                 return;
             }
 
-            // Collapse boilerplate PrefabInstance modification target lines:
-            // When searching for a Prefab GUID, each PrefabInstance has 1 m_SourcePrefab hit plus 5-30
-            // "- target: {guid: <PREFAB>}" lines. Keep only the clean PrefabInstance entry unless it's a real override.
-            var prefabInstancesWithSourceHit = new HashSet<long>();
-            var prefabInstancesEmittedFallback = new HashSet<long>();
-            for (int i = 0; i < rawHits.Count; i++)
-            {
-                if (rawHits[i].IsPrefabSourceHit)
-                    prefabInstancesWithSourceHit.Add(rawHits[i].DocFileId);
-            }
-
-            var scriptNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var prefabNameCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-            for (int i = 0; i < rawHits.Count && output.Count < MaxDetailsPerFile; i++)
-            {
-                RawYamlHit hit = rawHits[i];
-
-                if (hit.IsPrefabTargetBoilerplate)
-                {
-                    if (prefabInstancesWithSourceHit.Contains(hit.DocFileId))
-                        continue;
-                    if (!prefabInstancesEmittedFallback.Add(hit.DocFileId))
-                        continue;
-                    hit.IsPrefabSourceHit = true;
-                }
-
-                ReferenceMatchDetail detail = BuildYamlDetail(
-                    hit,
-                    assetPath,
-                    isHierarchyAsset,
-                    gameObjectNames,
-                    strippedGoToPrefab,
-                    transforms,
-                    goToTransform,
-                    prefabInstances,
-                    scriptNameCache,
-                    prefabNameCache);
-
-                output.Add(detail);
-            }
+            data.GameObjectNames = gameObjectNames;
+            data.StrippedGoToPrefab = strippedGoToPrefab;
+            data.Transforms = transforms;
+            data.GoToTransform = goToTransform;
+            data.PrefabInstances = prefabInstances;
+            data.RawYamlHits = rawHits;
         }
 
         private static ReferenceMatchDetail BuildYamlDetail(
@@ -1060,16 +1145,37 @@ namespace Bears
                     };
                 }
 
-                // Resolve the overridden child's relative path & real Component type from the source prefab/model
+                // Resolve the overridden child's relative path & real Component type from the source prefab/model,
+                // and flag stale serialized overrides whose target fileID no longer exists in the source asset.
                 string overridePath = piPath;
                 string overrideCompType = "Prefab Override";
+                ReferenceDetailKind overrideKind = ReferenceDetailKind.PrefabOverride;
+
                 if (hit.ModTargetFileId != 0 && !string.IsNullOrEmpty(hit.ModTargetGuid))
                 {
-                    ResolvePrefabOverrideTarget(hit.ModTargetGuid, hit.ModTargetFileId, out string childRelPath, out string compTypeName);
-                    if (!string.IsNullOrEmpty(childRelPath))
-                        overridePath = piPath + "/" + childRelPath;
-                    if (!string.IsNullOrEmpty(compTypeName))
-                        overrideCompType = compTypeName;
+                    OverrideTargetStatus status = ResolvePrefabOverrideTarget(
+                        hit.ModTargetGuid,
+                        hit.ModTargetFileId,
+                        out string childRelPath,
+                        out string compTypeName);
+
+                    if (status == OverrideTargetStatus.Resolved)
+                    {
+                        if (!string.IsNullOrEmpty(childRelPath))
+                            overridePath = piPath + "/" + childRelPath;
+                        if (!string.IsNullOrEmpty(compTypeName))
+                            overrideCompType = compTypeName;
+                    }
+                    else if (status == OverrideTargetStatus.OrphanedTarget)
+                    {
+                        overrideKind = ReferenceDetailKind.OrphanedPrefabOverride;
+                        overrideCompType = "Orphaned Override";
+                    }
+                    else if (status == OverrideTargetStatus.MissingSourceAsset)
+                    {
+                        overrideKind = ReferenceDetailKind.OrphanedPrefabOverride;
+                        overrideCompType = "Orphaned Override (missing source)";
+                    }
                 }
 
                 return new ReferenceMatchDetail
@@ -1081,7 +1187,7 @@ namespace Bears
                     LocalFileId = hit.ModTargetFileId != 0 ? hit.ModTargetFileId : 0,
                     PrefabInstanceFileId = hit.DocFileId,
                     LineNumber = hit.LineNumber,
-                    Kind = ReferenceDetailKind.PrefabOverride,
+                    Kind = overrideKind,
                 };
             }
 
@@ -1247,7 +1353,7 @@ namespace Bears
             }
         }
 
-        private static void ResolvePrefabOverrideTarget(
+        private static OverrideTargetStatus ResolvePrefabOverrideTarget(
             string sourceAssetGuid,
             long targetFileId,
             out string relativeChildPath,
@@ -1256,13 +1362,17 @@ namespace Bears
             relativeChildPath = null;
             componentTypeName = null;
 
+            string sourcePath = AssetDatabase.GUIDToAssetPath(sourceAssetGuid);
+            if (string.IsNullOrEmpty(sourcePath))
+                return OverrideTargetStatus.MissingSourceAsset;
+
             ulong tid = unchecked((ulong)targetFileId);
             if (!GlobalObjectId.TryParse($"GlobalObjectId_V1-1-{sourceAssetGuid}-{tid}-0", out GlobalObjectId gid))
-                return;
+                return OverrideTargetStatus.OrphanedTarget;
 
             Object srcObj = GlobalObjectId.GlobalObjectIdentifierToObjectSlow(gid);
             if (srcObj == null)
-                return;
+                return OverrideTargetStatus.OrphanedTarget;
 
             GameObject childGo = null;
             if (srcObj is Component comp)
@@ -1278,6 +1388,8 @@ namespace Bears
 
             if (childGo != null && childGo.transform.root != childGo.transform)
                 relativeChildPath = GetRelativePathFromRoot(childGo.transform.root, childGo.transform);
+
+            return OverrideTargetStatus.Resolved;
         }
 
         private static string ResolveAssetNameFromGuid(string guid, Dictionary<string, string> cache)
