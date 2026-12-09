@@ -63,21 +63,17 @@ namespace Bears
             // Supplementary: find model assets that resolve to this material
             // through the ModelImporter's name-based material search.
             // These references have no GUID on disk and are invisible to text search.
-            if (asset is Material)
+            if (asset is Material && GuidKey.TryParse(selectedGuid, out GuidKey matGuidKey))
             {
-                var materialTargets = new Dictionary<string, SearchResults>(StringComparer.OrdinalIgnoreCase)
-                {
-                    { selectedPath, results },
-                };
-                AppendModelImporterReferences(materialTargets);
+                AppendCachedModelImporterReferences(matGuidKey, results);
             }
 
             return results;
         }
 
         /// <summary>
-        /// Finds references to multiple asset GUIDs in a single disk scan pass, including
-        /// ModelImporter material references for any target that resolves to a Material.
+        /// Finds references to multiple asset GUIDs in one pass (using the inverted GUID index when available),
+        /// including cached ModelImporter material references for any target that resolves to a Material.
         /// </summary>
         public static List<SearchResults> FindReferencesToAssetGuids(IReadOnlyList<string> assetGuids)
         {
@@ -86,11 +82,20 @@ namespace Bears
                 return allResults;
 
             var validGuids = new List<string>(assetGuids.Count);
+            var parsedKeys = new List<GuidKey>(assetGuids.Count);
+            bool allValidGuidKeys = true;
+
             for (int i = 0; i < assetGuids.Count; i++)
             {
                 string guid = assetGuids[i];
-                if (!string.IsNullOrWhiteSpace(guid) && guid.Length >= 3)
-                    validGuids.Add(guid);
+                if (string.IsNullOrWhiteSpace(guid) || guid.Length < 3)
+                    continue;
+
+                validGuids.Add(guid);
+                if (GuidKey.TryParse(guid, out GuidKey key))
+                    parsedKeys.Add(key);
+                else
+                    allValidGuidKeys = false;
             }
 
             if (validGuids.Count == 0)
@@ -99,34 +104,40 @@ namespace Bears
             var stopwatch = Stopwatch.StartNew();
             string[] searchRoots = ReferenceFileScanner.GetSearchRoots(out string normalizedProjectDir);
 
-            List<string>[] matchedBatches = RunParallelFileScan(
-                searchRoots,
-                validGuids.ToArray(),
-                out bool canceled);
+            List<string>[] matchedBatches;
+            bool canceled;
 
-            if (canceled)
+            if (allValidGuidKeys)
             {
-                Debug.Log("Reference search canceled by user.");
-                return allResults;
+                if (!EnsureIndexUpToDate(searchRoots, normalizedProjectDir))
+                {
+                    Debug.Log("Reference search canceled by user.");
+                    return allResults;
+                }
+
+                matchedBatches = new List<string>[parsedKeys.Count];
+                for (int i = 0; i < parsedKeys.Count; i++)
+                    matchedBatches[i] = ReferenceIndex.QueryRelativePaths(parsedKeys[i]);
+            }
+            else
+            {
+                matchedBatches = RunParallelFileScan(searchRoots, validGuids.ToArray(), out canceled);
+                if (canceled)
+                {
+                    Debug.Log("Reference search canceled by user.");
+                    return allResults;
+                }
             }
 
-            var materialTargets = new Dictionary<string, SearchResults>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < validGuids.Count; i++)
             {
                 string guid = validGuids[i];
                 SearchResults res = BuildSearchResults(guid, matchedBatches[i], normalizedProjectDir);
                 allResults.Add(res);
 
-                if (res.TargetObject is Material)
-                {
-                    string matPath = AssetDatabase.GUIDToAssetPath(guid);
-                    if (!string.IsNullOrEmpty(matPath))
-                        materialTargets[matPath] = res;
-                }
+                if (res.TargetObject is Material && GuidKey.TryParse(guid, out GuidKey matGuidKey))
+                    AppendCachedModelImporterReferences(matGuidKey, res);
             }
-
-            if (materialTargets.Count > 0)
-                AppendModelImporterReferences(materialTargets);
 
             stopwatch.Stop();
             Debug.Log($"Batch search for {validGuids.Count} assets completed in <b>{stopwatch.Elapsed.TotalSeconds:F3}</b> seconds.");
@@ -134,64 +145,49 @@ namespace Bears
         }
 
         /// <summary>
-        /// Finds model assets (FBX, etc.) that reference any of the target materials through
-        /// Unity's ModelImporter dependency graph without loading model GameObjects/Meshes into memory.
+        /// Appends model assets (FBX, etc.) referencing the given material GUID using the cached
+        /// per-model AssetDependencyHash table in ReferenceIndex.
         /// </summary>
-        private static void AppendModelImporterReferences(Dictionary<string, SearchResults> materialResultsByPath)
+        private static void AppendCachedModelImporterReferences(GuidKey materialGuid, SearchResults results)
         {
-            if (materialResultsByPath == null || materialResultsByPath.Count == 0)
-                return;
-
-            string[] modelGuids = AssetDatabase.FindAssets("t:Model");
-            if (modelGuids.Length == 0)
-                return;
-
-            var seenPerResult = new Dictionary<SearchResults, HashSet<Object>>();
-            foreach (SearchResults res in materialResultsByPath.Values)
-                seenPerResult[res] = new HashSet<Object>(res.Assets);
-
             var uiTimer = Stopwatch.StartNew();
             long lastUiUpdateMs = -ProgressBarIntervalMs;
+            bool canceled = false;
 
             try
             {
-                for (int i = 0; i < modelGuids.Length; i++)
-                {
-                    if (!_suppressProgressBar)
+                List<string> modelPaths = ReferenceIndex.QueryModelImporterReferences(
+                    materialGuid,
+                    (done, total) =>
                     {
+                        if (_suppressProgressBar)
+                            return;
+
                         long elapsedMs = uiTimer.ElapsedMilliseconds;
-                        if (elapsedMs - lastUiUpdateMs >= ProgressBarIntervalMs)
+                        if (elapsedMs - lastUiUpdateMs < ProgressBarIntervalMs)
+                            return;
+
+                        lastUiUpdateMs = elapsedMs;
+                        float progress = total > 0 ? (float)done / total : 0f;
+                        if (EditorUtility.DisplayCancelableProgressBar(
+                            "Quick Reference Finder",
+                            $"Indexing model importers\u2026 ({done}/{total})",
+                            progress))
                         {
-                            lastUiUpdateMs = elapsedMs;
-                            if (EditorUtility.DisplayCancelableProgressBar(
-                                "Quick Reference Finder",
-                                $"Checking model importers\u2026 ({i}/{modelGuids.Length})",
-                                (float)i / modelGuids.Length))
-                            {
-                                break;
-                            }
+                            canceled = true;
                         }
-                    }
+                    },
+                    () => canceled);
 
-                    string modelPath = AssetDatabase.GUIDToAssetPath(modelGuids[i]);
-                    if (string.IsNullOrEmpty(modelPath))
-                        continue;
+                if (modelPaths.Count == 0)
+                    return;
 
-                    // GetDependencies queries Unity's ArtifactDB directly without loading meshes or prefabs.
-                    string[] deps = AssetDatabase.GetDependencies(modelPath, false);
-                    Object loadedModel = null;
-
-                    for (int d = 0; d < deps.Length; d++)
-                    {
-                        if (!materialResultsByPath.TryGetValue(deps[d], out SearchResults targetResult))
-                            continue;
-
-                        if (loadedModel == null)
-                            loadedModel = AssetDatabase.LoadMainAssetAtPath(modelPath);
-
-                        if (loadedModel != null && seenPerResult[targetResult].Add(loadedModel))
-                            targetResult.Assets.Add(loadedModel);
-                    }
+                var seen = new HashSet<Object>(results.Assets);
+                for (int i = 0; i < modelPaths.Count; i++)
+                {
+                    Object modelAsset = AssetDatabase.LoadMainAssetAtPath(modelPaths[i]);
+                    if (modelAsset != null && seen.Add(modelAsset))
+                        results.Assets.Add(modelAsset);
                 }
             }
             finally
@@ -237,24 +233,123 @@ namespace Bears
             var stopwatch = Stopwatch.StartNew();
 
             string[] searchRoots = ReferenceFileScanner.GetSearchRoots(out string normalizedProjectDir);
+            IList<string> matchedFiles;
 
-            List<string>[] matchedBatches = RunParallelFileScan(
-                searchRoots,
-                new[] { searchText },
-                out bool canceled);
-
-            if (canceled)
+            if (GuidKey.TryParse(searchText, out GuidKey guidKey))
             {
-                Debug.Log("Reference search canceled by user.");
-                return new SearchResults { SearchText = searchText };
+                if (!EnsureIndexUpToDate(searchRoots, normalizedProjectDir))
+                {
+                    Debug.Log("Reference search canceled by user.");
+                    return new SearchResults { SearchText = searchText };
+                }
+
+                matchedFiles = ReferenceIndex.QueryRelativePaths(guidKey);
+            }
+            else
+            {
+                List<string>[] matchedBatches = RunParallelFileScan(
+                    searchRoots,
+                    new[] { searchText },
+                    out bool canceled);
+
+                if (canceled)
+                {
+                    Debug.Log("Reference search canceled by user.");
+                    return new SearchResults { SearchText = searchText };
+                }
+
+                matchedFiles = matchedBatches[0];
             }
 
-            SearchResults results = BuildSearchResults(searchText, matchedBatches[0], normalizedProjectDir);
+            SearchResults results = BuildSearchResults(searchText, matchedFiles, normalizedProjectDir);
 
             stopwatch.Stop();
             Debug.Log($"Search for {searchText} completed in <b>{stopwatch.Elapsed.TotalSeconds:F3}</b> seconds. Found {results.Assets.Count} asset references and {results.NonAssetPaths.Count} non-asset references.");
 
             return results;
+        }
+
+        /// <summary>
+        /// Ensures ReferenceIndex is loaded and reconciled with disk, showing a cancelable progress bar if work is needed.
+        /// Returns false if the user canceled reconciliation.
+        /// </summary>
+        private static bool EnsureIndexUpToDate(string[] searchRoots, string normalizedProjectDir)
+        {
+            if (ReferenceIndex.IsReadyForImmediateQuery)
+                return true;
+
+            int completed = 0;
+            int total = 0;
+
+            using (var cts = new CancellationTokenSource())
+            {
+                Task reconcileTask = Task.Run(() =>
+                    ReferenceIndex.ReconcileOnWorker(
+                        searchRoots,
+                        normalizedProjectDir,
+                        cts.Token,
+                        (done, count) =>
+                        {
+                            Volatile.Write(ref completed, done);
+                            Volatile.Write(ref total, count);
+                        }));
+
+                var uiTimer = Stopwatch.StartNew();
+                long lastUiUpdateMs = -ProgressBarIntervalMs;
+
+                try
+                {
+                    while (!reconcileTask.Wait(25))
+                    {
+                        if (_suppressProgressBar)
+                            continue;
+
+                        long elapsedMs = uiTimer.ElapsedMilliseconds;
+                        if (elapsedMs - lastUiUpdateMs < ProgressBarIntervalMs)
+                            continue;
+
+                        lastUiUpdateMs = elapsedMs;
+                        int doneNow = Volatile.Read(ref completed);
+                        int totalNow = Volatile.Read(ref total);
+                        float progress = totalNow > 0 ? (float)doneNow / totalNow : 0f;
+                        string info = totalNow > 0
+                            ? $"Updating reference index\u2026 ({doneNow}/{totalNow})"
+                            : "Loading reference index\u2026";
+
+                        if (EditorUtility.DisplayCancelableProgressBar("Quick Reference Finder", info, progress))
+                        {
+                            cts.Cancel();
+                            try
+                            {
+                                reconcileTask.Wait(2000);
+                            }
+                            catch (AggregateException)
+                            {
+                                // Expected OperationCanceledException on cancel
+                            }
+                            return false;
+                        }
+                    }
+
+                    // Propagate any non-cancellation fault
+                    reconcileTask.GetAwaiter().GetResult();
+                    ReferenceIndex.FinishReconcileOnMainThread();
+                    return true;
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch (AggregateException ae) when (ae.InnerExceptions.All(e => e is OperationCanceledException))
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (!_suppressProgressBar)
+                        EditorUtility.ClearProgressBar();
+                }
+            }
         }
 
         /// <summary>
@@ -368,9 +463,18 @@ namespace Bears
                     continue;
 
                 string normalizedPath = rawPath.Replace("\\", "/");
-                string assetPath = normalizedPath.StartsWith(normalizedProjectDir, StringComparison.OrdinalIgnoreCase)
-                    ? normalizedPath.Substring(normalizedProjectDir.Length)
-                    : normalizedPath;
+                string assetPath;
+                string fullPath;
+                if (normalizedPath.StartsWith(normalizedProjectDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    assetPath = normalizedPath.Substring(normalizedProjectDir.Length);
+                    fullPath = rawPath;
+                }
+                else
+                {
+                    assetPath = normalizedPath;
+                    fullPath = normalizedProjectDir + normalizedPath;
+                }
 
                 // .meta file hits need the suffix stripped to resolve to the owning asset
                 bool wasMeta = assetPath.EndsWith(".meta", StringComparison.OrdinalIgnoreCase);
@@ -382,7 +486,7 @@ namespace Bears
                 if (wasMeta && string.Equals(AssetDatabase.AssetPathToGUID(assetPath), searchText, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                AddResultPath(results, assetPath, rawPath, seenAssets, seenNonAssets);
+                AddResultPath(results, assetPath, fullPath, seenAssets, seenNonAssets);
                 if (results.Assets.Count + results.NonAssetPaths.Count >= MaxResults)
                 {
                     Debug.LogWarning($"Reference search aborted: too many results (>={MaxResults}).");
@@ -525,6 +629,13 @@ namespace Bears
 
                     GUI.color   = Color.white;
                     GUI.enabled = true;
+
+                    if (GUILayout.Button(new GUIContent("\u21BB", "Rebuild persistent GUID reference index"), GUILayout.Width(26)))
+                    {
+                        ReferenceIndex.Invalidate();
+                        string[] roots = ReferenceFileScanner.GetSearchRoots(out string normRoot);
+                        EnsureIndexUpToDate(roots, normRoot);
+                    }
                 }
             }
 
